@@ -1,0 +1,417 @@
+{
+  "index_patterns": ["soc-events-*"],
+  "priority": 500,
+  "_meta": {
+    "description": "SOC Tool investigation corpus. ECS-aligned Windows security telemetry.",
+    "managed_by": "infrastructure/elastic/scripts/soc_elastic.py",
+    "ecs_version": "8.11.0"
+  },
+  "template": {
+    "aliases": {
+      "soc-events": {}
+    },
+    "settings": {
+      "index": {
+        "number_of_shards": 1,
+        "number_of_replicas": 0,
+        "refresh_interval": "5s",
+        "codec": "best_compression",
+        "mapping": {
+          "total_fields": { "limit": 4000 },
+          "ignore_malformed": true
+        },
+        "sort": {
+          "field": ["@timestamp"],
+          "order": ["desc"]
+        },
+        "max_result_window": 10000,
+        "max_docvalue_fields_search": 200
+      }
+    },
+    "mappings": {
+      "dynamic": true,
+      "date_detection": false,
+      "numeric_detection": false,
+      "_source": { "enabled": true },
+      "dynamic_templates": [
+        {
+          "event_original_never_indexed": {
+            "path_match": "event.original",
+            "mapping": { "type": "keyword", "index": false, "doc_values": false }
+          }
+        },
+        {
+          "winlog_event_data_as_keyword": {
+            "path_match": "winlog.event_data.*",
+            "mapping": { "type": "keyword", "ignore_above": 2048 }
+          }
+        },
+        {
+          "message_like_as_text": {
+            "match": "message",
+            "match_mapping_type": "string",
+            "mapping": { "type": "match_only_text" }
+          }
+        },
+        {
+          "strings_as_keyword": {
+            "match_mapping_type": "string",
+            "mapping": { "type": "keyword", "ignore_above": 1024 }
+          }
+        }
+      ],
+      "properties": {
+        "@timestamp":   { "type": "date" },
+        "message":      { "type": "match_only_text" },
+        "tags":         { "type": "keyword" },
+        "labels":       { "type": "object", "dynamic": true },
+
+        "ecs":  { "properties": { "version": { "type": "keyword" } } },
+
+        "event": {
+          "properties": {
+            "id":        { "type": "keyword" },
+            "kind":      { "type": "keyword" },
+            "category":  { "type": "keyword" },
+            "type":      { "type": "keyword" },
+            "action":    { "type": "keyword" },
+            "outcome":   { "type": "keyword" },
+            "code":      { "type": "keyword" },
+            "provider":  { "type": "keyword" },
+            "module":    { "type": "keyword" },
+            "dataset":   { "type": "keyword" },
+            "severity":  { "type": "long" },
+            "sequence":  { "type": "long" },
+            "created":   { "type": "date" },
+            "ingested":  { "type": "date" },
+            "duration":  { "type": "long" },
+            "original":  { "type": "keyword", "index": false, "doc_values": false }
+          }
+        },
+
+        "user": {
+          "properties": {
+            "id":       { "type": "keyword" },
+            "name":     { "type": "keyword", "fields": { "text": { "type": "match_only_text" } } },
+            "domain":   { "type": "keyword" },
+            "full_name":{ "type": "keyword" },
+            "email":    { "type": "keyword" },
+            "hash":     { "type": "keyword" },
+            "roles":    { "type": "keyword" },
+            "target": {
+              "properties": {
+                "id":     { "type": "keyword" },
+                "name":   { "type": "keyword" },
+                "domain": { "type": "keyword" }
+              }
+            },
+            "effective": {
+              "properties": {
+                "id":     { "type": "keyword" },
+                "name":   { "type": "keyword" },
+                "domain": { "type": "keyword" }
+              }
+            }
+          }
+        },
+
+        "host": {
+          "properties": {
+            "id":            { "type": "keyword" },
+            "name":          { "type": "keyword" },
+            "hostname":      { "type": "keyword" },
+            "domain":        { "type": "keyword" },
+            "ip":            { "type": "ip" },
+            "mac":           { "type": "keyword" },
+            "architecture":  { "type": "keyword" },
+            "type":          { "type": "keyword" },
+            "os": {
+              "properties": {
+                "name":     { "type": "keyword" },
+                "family":   { "type": "keyword" },
+                "platform": { "type": "keyword" },
+                "version":  { "type": "keyword" },
+                "kernel":   { "type": "keyword" }
+              }
+            }
+          }
+        },
+
+        "process": {
+          "properties": {
+            "entity_id":         { "type": "keyword" },
+            "pid":               { "type": "long" },
+            "name":              { "type": "keyword", "fields": { "text": { "type": "match_only_text" } } },
+            "executable":        { "type": "keyword", "fields": { "text": { "type": "match_only_text" } } },
+            "command_line":      { "type": "wildcard", "fields": { "text": { "type": "match_only_text" } } },
+            "args":              { "type": "keyword" },
+            "args_count":        { "type": "long" },
+            "working_directory": { "type": "keyword" },
+            "title":             { "type": "keyword" },
+            "start":             { "type": "date" },
+            "end":               { "type": "date" },
+            "exit_code":         { "type": "long" },
+            "hash": {
+              "properties": {
+                "md5":    { "type": "keyword" },
+                "sha1":   { "type": "keyword" },
+                "sha256": { "type": "keyword" }
+              }
+            },
+            "pe": {
+              "properties": {
+                "imphash":          { "type": "keyword" },
+                "original_file_name": { "type": "keyword" },
+                "company":          { "type": "keyword" },
+                "description":      { "type": "keyword" },
+                "product":          { "type": "keyword" },
+                "file_version":     { "type": "keyword" }
+              }
+            },
+            "parent": {
+              "properties": {
+                "entity_id":         { "type": "keyword" },
+                "pid":               { "type": "long" },
+                "name":              { "type": "keyword", "fields": { "text": { "type": "match_only_text" } } },
+                "executable":        { "type": "keyword", "fields": { "text": { "type": "match_only_text" } } },
+                "command_line":      { "type": "wildcard", "fields": { "text": { "type": "match_only_text" } } },
+                "args":              { "type": "keyword" },
+                "working_directory": { "type": "keyword" },
+                "start":             { "type": "date" }
+              }
+            }
+          }
+        },
+
+        "source": {
+          "properties": {
+            "ip":       { "type": "ip" },
+            "port":     { "type": "long" },
+            "domain":   { "type": "keyword" },
+            "address":  { "type": "keyword" },
+            "mac":      { "type": "keyword" },
+            "bytes":    { "type": "long" },
+            "packets":  { "type": "long" },
+            "user":     { "properties": { "name": { "type": "keyword" }, "domain": { "type": "keyword" } } }
+          }
+        },
+
+        "destination": {
+          "properties": {
+            "ip":       { "type": "ip" },
+            "port":     { "type": "long" },
+            "domain":   { "type": "keyword" },
+            "address":  { "type": "keyword" },
+            "mac":      { "type": "keyword" },
+            "bytes":    { "type": "long" },
+            "packets":  { "type": "long" }
+          }
+        },
+
+        "network": {
+          "properties": {
+            "transport":  { "type": "keyword" },
+            "protocol":   { "type": "keyword" },
+            "direction":  { "type": "keyword" },
+            "type":       { "type": "keyword" },
+            "bytes":      { "type": "long" },
+            "packets":    { "type": "long" },
+            "community_id": { "type": "keyword" }
+          }
+        },
+
+        "dns": {
+          "properties": {
+            "type":        { "type": "keyword" },
+            "op_code":     { "type": "keyword" },
+            "response_code": { "type": "keyword" },
+            "resolved_ip": { "type": "ip" },
+            "question": {
+              "properties": {
+                "name":            { "type": "keyword" },
+                "type":            { "type": "keyword" },
+                "registered_domain": { "type": "keyword" },
+                "top_level_domain":  { "type": "keyword" },
+                "subdomain":       { "type": "keyword" }
+              }
+            },
+            "answers": {
+              "properties": {
+                "data": { "type": "keyword" },
+                "type": { "type": "keyword" },
+                "name": { "type": "keyword" }
+              }
+            }
+          }
+        },
+
+        "file": {
+          "properties": {
+            "path":      { "type": "keyword", "fields": { "text": { "type": "match_only_text" } } },
+            "name":      { "type": "keyword" },
+            "directory": { "type": "keyword" },
+            "extension": { "type": "keyword" },
+            "size":      { "type": "long" },
+            "created":   { "type": "date" },
+            "mtime":     { "type": "date" },
+            "hash": {
+              "properties": {
+                "md5":    { "type": "keyword" },
+                "sha1":   { "type": "keyword" },
+                "sha256": { "type": "keyword" }
+              }
+            },
+            "pe": { "properties": { "imphash": { "type": "keyword" } } }
+          }
+        },
+
+        "dll": {
+          "properties": {
+            "name":       { "type": "keyword" },
+            "path":       { "type": "keyword" },
+            "hash": {
+              "properties": {
+                "md5":    { "type": "keyword" },
+                "sha1":   { "type": "keyword" },
+                "sha256": { "type": "keyword" }
+              }
+            },
+            "pe": { "properties": { "imphash": { "type": "keyword" }, "company": { "type": "keyword" } } }
+          }
+        },
+
+        "registry": {
+          "properties": {
+            "hive":       { "type": "keyword" },
+            "key":        { "type": "keyword" },
+            "path":       { "type": "keyword" },
+            "value":      { "type": "keyword" },
+            "data": { "properties": { "strings": { "type": "wildcard" }, "type": { "type": "keyword" } } }
+          }
+        },
+
+        "service": {
+          "properties": {
+            "id":    { "type": "keyword" },
+            "name":  { "type": "keyword" },
+            "type":  { "type": "keyword" },
+            "state": { "type": "keyword" }
+          }
+        },
+
+        "related": {
+          "properties": {
+            "ip":    { "type": "ip" },
+            "user":  { "type": "keyword" },
+            "hosts": { "type": "keyword" },
+            "hash":  { "type": "keyword" }
+          }
+        },
+
+        "threat": {
+          "properties": {
+            "framework": { "type": "keyword" },
+            "tactic": {
+              "properties": {
+                "id": { "type": "keyword" }, "name": { "type": "keyword" }, "reference": { "type": "keyword" }
+              }
+            },
+            "technique": {
+              "properties": {
+                "id": { "type": "keyword" }, "name": { "type": "keyword" }, "reference": { "type": "keyword" }
+              }
+            }
+          }
+        },
+
+        "winlog": {
+          "properties": {
+            "channel":       { "type": "keyword" },
+            "event_id":      { "type": "keyword" },
+            "record_id":     { "type": "long" },
+            "provider_name": { "type": "keyword" },
+            "provider_guid": { "type": "keyword" },
+            "computer_name": { "type": "keyword" },
+            "task":          { "type": "keyword" },
+            "opcode":        { "type": "keyword" },
+            "keywords":      { "type": "keyword" },
+            "version":       { "type": "long" },
+            "activity_id":   { "type": "keyword" },
+            "user": {
+              "properties": {
+                "identifier": { "type": "keyword" },
+                "name":       { "type": "keyword" },
+                "domain":     { "type": "keyword" },
+                "type":       { "type": "keyword" }
+              }
+            },
+            "process": {
+              "properties": {
+                "pid":    { "type": "long" },
+                "thread": { "properties": { "id": { "type": "long" } } }
+              }
+            },
+            "logon": {
+              "properties": {
+                "id":   { "type": "keyword" },
+                "type": { "type": "keyword" },
+                "failure": {
+                  "properties": {
+                    "reason":    { "type": "keyword" },
+                    "status":    { "type": "keyword" },
+                    "sub_status":{ "type": "keyword" }
+                  }
+                }
+              }
+            },
+            "event_data": { "type": "object", "dynamic": true }
+          }
+        },
+
+        "powershell": {
+          "properties": {
+            "sequence": { "type": "long" },
+            "total":    { "type": "long" },
+            "id":       { "type": "keyword" },
+            "pipeline_id": { "type": "keyword" },
+            "runspace_id": { "type": "keyword" },
+            "engine":   { "properties": { "version": { "type": "keyword" }, "previous_state": { "type": "keyword" }, "new_state": { "type": "keyword" } } },
+            "process":  { "properties": { "executable_version": { "type": "keyword" } } },
+            "connected_user": { "properties": { "domain": { "type": "keyword" }, "name": { "type": "keyword" } } },
+            "command": {
+              "properties": {
+                "name":  { "type": "keyword" },
+                "type":  { "type": "keyword" },
+                "path":  { "type": "keyword" },
+                "value": { "type": "wildcard", "fields": { "text": { "type": "match_only_text" } } },
+                "invocation_details": {
+                  "type": "object",
+                  "properties": {
+                    "type":  { "type": "keyword" },
+                    "value": { "type": "keyword", "ignore_above": 2048 },
+                    "name":  { "type": "keyword" }
+                  }
+                }
+              }
+            },
+            "file": {
+              "properties": {
+                "script_block_id":   { "type": "keyword" },
+                "script_block_text": { "type": "wildcard", "fields": { "text": { "type": "match_only_text" } } }
+              }
+            }
+          }
+        },
+
+        "soc": {
+          "properties": {
+            "dataset":      { "type": "keyword" },
+            "dataset_kind": { "type": "keyword" },
+            "source_file":  { "type": "keyword" },
+            "time_shift_seconds": { "type": "long" }
+          }
+        }
+      }
+    }
+  }
+}

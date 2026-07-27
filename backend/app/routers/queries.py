@@ -1,0 +1,216 @@
+"""Query generation, execution, results, evaluation, pivots."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from .. import serializers
+from ..config import settings
+from ..db import get_db
+from ..models import (Entity, Evaluation, InvestigationQuery, QueryExecution,
+                     QueryResult, SuggestedPivot)
+from ..schemas.ai import EntityRef
+from ..schemas.api import (CreateManualQueryRequest, DraftQueryRequest,
+                          GenerateRequest)
+from ..services import engine, query_engine
+from ..services.ai import get_provider
+
+router = APIRouter(prefix="/api", tags=["queries"])
+
+
+# ---- generation (Part 2) ----
+
+@router.post("/investigations/{inv_id}/generate")
+def generate(inv_id: str, body: GenerateRequest, db: Session = Depends(get_db)):
+    try:
+        created = query_engine.generate_queries(db, inv_id, body.scope)
+    except engine.EngineError as exc:
+        raise HTTPException(400, str(exc))
+    return {"scope": body.scope,
+            "created": [serializers.query(db, q) for q in created],
+            "count": len(created)}
+
+
+@router.get("/investigations/{inv_id}/queries")
+def list_queries(inv_id: str, status: str | None = None,
+                 db: Session = Depends(get_db)):
+    q = db.query(InvestigationQuery).filter(
+        InvestigationQuery.investigation_id == inv_id)
+    if status:
+        q = q.filter(InvestigationQuery.status == status)
+    queries = q.order_by(InvestigationQuery.created_at.desc()).all()
+    return [serializers.query(db, x) for x in queries]
+
+
+@router.get("/queries/{query_id}")
+def get_query(query_id: str, db: Session = Depends(get_db)):
+    q = db.get(InvestigationQuery, query_id)
+    if q is None:
+        raise HTTPException(404, "Query not found.")
+    return serializers.query(db, q)
+
+
+@router.post("/investigations/{inv_id}/queries")
+def create_manual_query(inv_id: str, body: CreateManualQueryRequest,
+                        db: Session = Depends(get_db)):
+    """Analyst-authored plaintext query. Created ready -- never auto-executed."""
+    try:
+        q = query_engine.create_manual_query(
+            db, inv_id, title=body.title, query_text=body.query,
+            start=body.time_range_start, end=body.time_range_end)
+    except engine.EngineError as exc:
+        raise HTTPException(400, str(exc))
+    return serializers.query(db, q)
+
+
+@router.post("/investigations/{inv_id}/queries/draft")
+def draft_manual_query(inv_id: str, body: DraftQueryRequest,
+                       db: Session = Depends(get_db)):
+    """Draft a plaintext Lucene query from a plain-English title. Returns text
+    for the analyst to review/edit -- nothing is persisted or executed."""
+    try:
+        engine.get_investigation(db, inv_id)
+    except engine.EngineError as exc:
+        raise HTTPException(404, str(exc))
+    known_kinds = {"user", "host", "ip", "hash", "process", "domain"}
+    entities = [EntityRef(kind=e.kind, value=e.value)
+                for e in db.query(Entity)
+                .filter(Entity.investigation_id == inv_id).all()
+                if e.kind in known_kinds]
+    query_text = get_provider().draft_query(body.title, entities)
+    return {"title": body.title, "query": query_text}
+
+
+@router.post("/queries/{query_id}/reject")
+def reject_query(query_id: str, db: Session = Depends(get_db)):
+    try:
+        q = query_engine.reject_query(db, query_id)
+    except engine.EngineError as exc:
+        raise HTTPException(400, str(exc))
+    return serializers.query(db, q)
+
+
+@router.post("/queries/{query_id}/restore")
+def restore_query(query_id: str, db: Session = Depends(get_db)):
+    try:
+        q = query_engine.restore_query(db, query_id)
+    except engine.EngineError as exc:
+        raise HTTPException(400, str(exc))
+    return serializers.query(db, q)
+
+
+# ---- execution (Part 3) ----
+
+@router.post("/queries/{query_id}/execute")
+def execute(query_id: str, db: Session = Depends(get_db)):
+    try:
+        execution = query_engine.execute_query(db, query_id)
+    except engine.EngineError as exc:
+        raise HTTPException(404, str(exc))
+    if execution.status == "failed":
+        return {"execution": serializers.execution_brief(execution),
+                "error": execution.error}
+    return {"execution": serializers.execution_brief(execution)}
+
+
+@router.get("/executions/{execution_id}")
+def get_execution(execution_id: str, db: Session = Depends(get_db)):
+    execution = db.get(QueryExecution, execution_id)
+    if execution is None:
+        raise HTTPException(404, "Execution not found.")
+    return serializers.execution_brief(execution)
+
+
+# ---- results (Part 8) -- paginated, filterable ----
+
+@router.get("/executions/{execution_id}/results")
+def get_results(execution_id: str,
+                page: int = Query(1, ge=1),
+                page_size: int = Query(settings.results_page_size, ge=1, le=500),
+                q: str | None = None,
+                event_type: str | None = None,
+                include_raw: bool = False,
+                db: Session = Depends(get_db)):
+    execution = db.get(QueryExecution, execution_id)
+    if execution is None:
+        raise HTTPException(404, "Execution not found.")
+
+    query = db.query(QueryResult).filter(
+        QueryResult.execution_id == execution_id)
+    all_rows = query.order_by(QueryResult.seq).all()
+
+    # in-memory filter over the stored summary (result sets are bounded by
+    # max_results_per_execution, so this is safe and keeps the API simple)
+    if event_type:
+        all_rows = [r for r in all_rows
+                    if r.summary.get("event_type") == event_type]
+    if q:
+        needle = q.lower()
+        all_rows = [r for r in all_rows
+                    if needle in str(r.summary).lower()]
+
+    total = len(all_rows)
+    start = (page - 1) * page_size
+    rows = all_rows[start:start + page_size]
+    return {
+        "execution_id": execution_id,
+        "page": page,
+        "page_size": page_size,
+        "returned": len(rows),
+        "filtered_total": total,
+        "stored_total": execution.stored_results,
+        "backend_total_hits": execution.total_hits,
+        "backend_total_is_exact": execution.total_is_exact,
+        "partial": execution.partial,
+        "results": [serializers.query_result(r, include_raw=include_raw)
+                    for r in rows],
+    }
+
+
+@router.get("/results/{result_id}")
+def get_result(result_id: str, db: Session = Depends(get_db)):
+    r = db.get(QueryResult, result_id)
+    if r is None:
+        raise HTTPException(404, "Result not found.")
+    return serializers.query_result(r, include_raw=True)
+
+
+# ---- evaluation (Part 4) ----
+
+@router.post("/executions/{execution_id}/evaluate")
+def evaluate(execution_id: str, db: Session = Depends(get_db)):
+    try:
+        evaluation = query_engine.evaluate_execution(db, execution_id)
+    except engine.EngineError as exc:
+        raise HTTPException(400, str(exc))
+    return serializers.evaluation(evaluation)
+
+
+@router.get("/executions/{execution_id}/evaluation")
+def get_evaluation(execution_id: str, db: Session = Depends(get_db)):
+    execution = db.get(QueryExecution, execution_id)
+    if execution is None or execution.evaluation is None:
+        raise HTTPException(404, "No evaluation for this execution.")
+    return serializers.evaluation(execution.evaluation)
+
+
+# ---- pivots (Part 4/5) ----
+
+@router.post("/pivots/{pivot_id}/accept")
+def accept_pivot(pivot_id: str, db: Session = Depends(get_db)):
+    """Create a new suggested query from a pivot. Does NOT execute it."""
+    try:
+        query = query_engine.accept_pivot(db, pivot_id)
+    except engine.EngineError as exc:
+        raise HTTPException(400, str(exc))
+    return serializers.query(db, query)
+
+
+@router.post("/pivots/{pivot_id}/dismiss")
+def dismiss_pivot(pivot_id: str, db: Session = Depends(get_db)):
+    try:
+        query_engine.dismiss_pivot(db, pivot_id)
+    except engine.EngineError as exc:
+        raise HTTPException(404, str(exc))
+    return {"ok": True}

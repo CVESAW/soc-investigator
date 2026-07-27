@@ -1,0 +1,216 @@
+# =============================================================================
+# SOC Tool — local Elastic development stack
+# =============================================================================
+# Minimum viable stack for the MVP: one Elasticsearch node + Kibana.
+#
+# Deliberately NOT included: Logstash, Fleet Server, Elastic Agent, APM,
+# Enterprise Search, additional ES nodes. None of them are needed to search
+# security events over the REST API, and each one costs a laptop 0.5-2 GB.
+#
+# Deviations from the official multi-node compose example, and why:
+#   * single node instead of 3   -> a 3-node cluster on a laptop is ~6 GB of RAM
+#                                   for zero functional benefit in development.
+#   * HTTP TLS disabled          -> avoids shipping a self-signed CA into every
+#                                   developer's backend service and browser.
+#                                   Authentication is still REQUIRED (see
+#                                   xpack.security.enabled=true). The stack is
+#                                   bound to 127.0.0.1 by default.
+#                                   See README "Enabling TLS" to turn it on.
+# =============================================================================
+
+name: ${COMPOSE_PROJECT_NAME:-soc-elastic}
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # setup — runs once, then exits. Sets the built-in kibana_system password so
+  # Kibana can authenticate. Idempotent: safe to run on every `up`.
+  # Reuses the already-pulled Elasticsearch image, so it costs no extra download.
+  # ---------------------------------------------------------------------------
+  setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: soc-es-setup
+    user: "0"
+    environment:
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD}
+      KIBANA_PASSWORD: ${KIBANA_PASSWORD}
+    command:
+      - bash
+      - -c
+      - |
+        set -eu
+        # Doubled dollar signs below stop Compose interpolating these names at
+        # parse time, so the container shell reads them from `environment:`
+        # above. That keeps secrets out of `docker compose config` output.
+        if [ -z "$${ELASTIC_PASSWORD:-}" ]; then
+          echo "FATAL: ELASTIC_PASSWORD is not set. Did you copy .env.example to .env?" >&2
+          exit 1
+        fi
+        if [ -z "$${KIBANA_PASSWORD:-}" ]; then
+          echo "FATAL: KIBANA_PASSWORD is not set. Did you copy .env.example to .env?" >&2
+          exit 1
+        fi
+        echo "Waiting for Elasticsearch to answer..."
+        until curl -s -o /dev/null http://elasticsearch:9200; do sleep 2; done
+        echo "Setting the kibana_system password..."
+        until curl -s -f -X POST \
+          -u "elastic:$${ELASTIC_PASSWORD}" \
+          -H 'Content-Type: application/json' \
+          "http://elasticsearch:9200/_security/user/kibana_system/_password" \
+          -d "{\"password\":\"$${KIBANA_PASSWORD}\"}" > /dev/null; do
+          sleep 3
+        done
+        echo "setup: done."
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks: [soc-elastic]
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # elasticsearch — the SIEM data store the application queries.
+  # ---------------------------------------------------------------------------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: soc-elasticsearch
+    environment:
+      - node.name=soc-es01
+      - cluster.name=${CLUSTER_NAME:-soc-dev-cluster}
+      - discovery.type=single-node
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - bootstrap.memory_lock=true
+      - ES_JAVA_OPTS=-Xms${ES_HEAP:-2g} -Xmx${ES_HEAP:-2g}
+      # --- security: authentication is ON; only transport-layer TLS is off ---
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=false
+      - xpack.security.transport.ssl.enabled=false
+      - xpack.license.self_generated.type=${LICENSE:-basic}
+      # --- laptop tuning ---
+      - xpack.ml.enabled=${ES_ML_ENABLED:-false}
+      - cluster.routing.allocation.disk.threshold_enabled=${ES_DISK_THRESHOLD_ENABLED:-false}
+      - action.destructive_requires_name=true
+      # Lets a browser-based tool (and Kibana dev tools) reach ES directly if needed.
+      - http.cors.enabled=false
+    ports:
+      - "${ES_BIND_HOST:-127.0.0.1}:${ES_PORT:-9200}:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    mem_limit: ${ES_MEM_LIMIT:-3g}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      # yellow is the correct healthy state for a single node: replicas of any
+      # index created with number_of_replicas>0 can never be assigned.
+      test:
+        - CMD-SHELL
+        - >-
+          curl -s -u "elastic:$${ELASTIC_PASSWORD}"
+          "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s"
+          | grep -qE '"status":"(green|yellow)"'
+      interval: 10s
+      timeout: 10s
+      retries: 60
+      start_period: 30s
+    networks: [soc-elastic]
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # kibana — Discover / Elastic Security UI / Dev Tools console.
+  # Not required by the application at runtime, but it is how a developer
+  # explores the data and prototypes queries before wiring them into the product.
+  # ---------------------------------------------------------------------------
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    container_name: soc-kibana
+    environment:
+      - SERVERNAME=soc-kibana
+      - SERVER_HOST=0.0.0.0
+      - SERVER_PUBLICBASEURL=http://localhost:${KIBANA_PORT:-5601}
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
+      - XPACK_SECURITY_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - NODE_OPTIONS=${KIBANA_NODE_OPTIONS:---max-old-space-size=1024}
+      - TELEMETRY_OPTIN=false
+      - MONITORING_UI_CONTAINER_ELASTICSEARCH_ENABLED=false
+    ports:
+      - "${KIBANA_BIND_HOST:-127.0.0.1}:${KIBANA_PORT:-5601}:5601"
+    volumes:
+      - kibanadata:/usr/share/kibana/data
+    mem_limit: ${KIBANA_MEM_LIMIT:-1500m}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -s http://localhost:5601/api/status
+          | grep -q '"level":"available"'
+      interval: 15s
+      timeout: 10s
+      retries: 60
+      start_period: 60s
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    networks: [soc-elastic]
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # loader — one-shot tooling container. NOT started by `docker compose up`
+  # (it sits behind the "tools" profile). It exists so that a clean machine
+  # needs only Docker: no host Python, no pip install.
+  #
+  #   docker compose run --rm loader bootstrap
+  #   docker compose run --rm loader load
+  #   docker compose run --rm loader validate
+  #
+  # The same scripts run natively on the host if you prefer:
+  #   python scripts/soc_elastic.py load
+  # ---------------------------------------------------------------------------
+  loader:
+    profiles: ["tools"]
+    image: python:3.12-slim
+    container_name: soc-elastic-loader
+    working_dir: /work
+    environment:
+      - ES_URL=http://elasticsearch:9200
+      - KIBANA_URL=http://kibana:5601
+      - ELASTIC_USERNAME=${ELASTIC_USERNAME:-elastic}
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - SOC_APP_USERNAME=${SOC_APP_USERNAME:-soc_app}
+      - SOC_APP_PASSWORD=${SOC_APP_PASSWORD}
+      - LOAD_APT29_DAY1=${LOAD_APT29_DAY1:-true}
+      - LOAD_APT29_DAY2=${LOAD_APT29_DAY2:-false}
+      - LOAD_BASELINE=${LOAD_BASELINE:-true}
+      - INCLUDE_EVENT_ORIGINAL=${INCLUDE_EVENT_ORIGINAL:-true}
+      - SHIFT_TIMESTAMPS=${SHIFT_TIMESTAMPS:-false}
+      - BULK_BATCH_SIZE=${BULK_BATCH_SIZE:-2000}
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./scripts:/work/scripts:ro
+      - ./config:/work/config:ro
+      - ./queries:/work/queries:ro
+      - ./data:/work/data
+    entrypoint: ["python", "/work/scripts/soc_elastic.py"]
+    command: ["--help"]
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks: [soc-elastic]
+
+volumes:
+  esdata:
+    name: ${COMPOSE_PROJECT_NAME:-soc-elastic}_esdata
+  kibanadata:
+    name: ${COMPOSE_PROJECT_NAME:-soc-elastic}_kibanadata
+
+networks:
+  soc-elastic:
+    name: ${COMPOSE_PROJECT_NAME:-soc-elastic}_net
+    driver: bridge

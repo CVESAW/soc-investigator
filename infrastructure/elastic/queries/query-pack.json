@@ -1,0 +1,595 @@
+{
+  "$comment": [
+    "Executable proof that the environment works, and the reference set of query",
+    "shapes the SOC Tool's Elastic adapter has to be able to emit.",
+    "",
+    "Run them all:      docker compose run --rm loader queries",
+    "Run one, verbose:  docker compose run --rm loader queries --id Q13 --show 3",
+    "",
+    "Time placeholders: any string of the form {{ANCHOR}}, {{ANCHOR-30m}} or",
+    "{{ANCHOR+2h}} is resolved at run time against the newest document matching",
+    "the query's `anchor` block. This is deliberate -- it keeps the pack working",
+    "whether SHIFT_TIMESTAMPS is true or false, and it mirrors how the product",
+    "itself builds a pivot ('give me +/- 30 minutes around THIS event')."
+  ],
+  "queries": [
+    {
+      "id": "Q01",
+      "title": "Authentication events for a specific user",
+      "scenario": "A - suspicious login",
+      "requirement": "Search for authentication events for a user",
+      "description": "Every logon, logoff and logon failure for user tflenderson, newest first.",
+      "kql": "event.category : \"authentication\" and user.name : \"tflenderson\"",
+      "min_hits": 5,
+      "validate": true,
+      "show_fields": ["@timestamp", "event.action", "event.outcome", "user.name", "host.name", "source.ip", "winlog.logon.type"],
+      "dsl": {
+        "size": 20,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "authentication" } },
+              { "term": { "user.name": "tflenderson" } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "Q02",
+      "title": "Suspicious login - the seed event",
+      "scenario": "A - suspicious login",
+      "requirement": "Initial event: suspicious login by user X",
+      "description": "Successful interactive/remote logons that came from an address outside RFC1918. This is the shape of the event an analyst would paste into a new investigation.",
+      "kql": "event.category : \"authentication\" and event.outcome : \"success\" and not source.ip : (10.0.0.0/8 or 172.16.0.0/12 or 192.168.0.0/16 or \"::1\" or \"127.0.0.1\")",
+      "min_hits": 1,
+      "validate": true,
+      "show_fields": ["@timestamp", "user.name", "host.name", "source.ip", "winlog.logon.type", "event.outcome"],
+      "dsl": {
+        "size": 20,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "authentication" } },
+              { "term": { "event.outcome": "success" } },
+              { "exists": { "field": "source.ip" } }
+            ],
+            "must_not": [
+              { "term": { "source.ip": "10.0.0.0/8" } },
+              { "term": { "source.ip": "172.16.0.0/12" } },
+              { "term": { "source.ip": "192.168.0.0/16" } },
+              { "term": { "source.ip": "127.0.0.0/8" } },
+              { "term": { "source.ip": "::1" } },
+              { "term": { "source.ip": "fe80::/10" } },
+              { "term": { "source.ip": "169.254.0.0/16" } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "Q03",
+      "title": "All logins within a time range",
+      "scenario": "A - pivot: session time window",
+      "requirement": "Search for all logins within a time range",
+      "description": "Every logon attempt in the two hours surrounding the suspicious login. Demonstrates the range filter the product uses for its configurable pivot window.",
+      "kql": "event.category : \"authentication\" and event.type : \"start\" and @timestamp >= \"{{ANCHOR-1h}}\" and @timestamp <= \"{{ANCHOR+1h}}\"",
+      "min_hits": 5,
+      "validate": true,
+      "anchor": {
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "authentication" } },
+              { "term": { "source.ip": "45.77.65.211" } },
+              { "term": { "event.outcome": "success" } }
+            ]
+          }
+        }
+      },
+      "show_fields": ["@timestamp", "user.name", "host.name", "source.ip", "event.outcome"],
+      "dsl": {
+        "size": 50,
+        "sort": [{ "@timestamp": "asc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "authentication" } },
+              { "term": { "event.type": "start" } },
+              { "range": { "@timestamp": { "gte": "{{ANCHOR-1h}}", "lte": "{{ANCHOR+1h}}" } } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "Q04",
+      "title": "Other logins from the same source IP",
+      "scenario": "A - pivot: same source IP",
+      "requirement": "Logins from the same source IP",
+      "description": "Every account this source address touched, successful or not, aggregated per user and outcome. This is the pivot that turns one suspicious login into a password-spray finding.",
+      "kql": "event.category : \"authentication\" and source.ip : \"45.77.65.211\"",
+      "min_hits": 10,
+      "validate": true,
+      "show_fields": ["@timestamp", "user.name", "event.outcome", "host.name"],
+      "dsl": {
+        "size": 5,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "authentication" } },
+              { "term": { "source.ip": "45.77.65.211" } }
+            ]
+          }
+        },
+        "aggs": {
+          "per_user": {
+            "terms": { "field": "user.name", "size": 20 },
+            "aggs": { "per_outcome": { "terms": { "field": "event.outcome", "size": 3 } } }
+          }
+        }
+      }
+    },
+    {
+      "id": "Q05",
+      "title": "All activity by the same user in the session window",
+      "scenario": "A - pivot: user activity during the session",
+      "requirement": "Activity by the same user during the relevant session/time window",
+      "description": "Everything the compromised account did in the two hours after the logon, across every event category.",
+      "kql": "user.name : \"tflenderson\" and @timestamp >= \"{{ANCHOR-5m}}\" and @timestamp <= \"{{ANCHOR+2h}}\"",
+      "min_hits": 3,
+      "validate": true,
+      "anchor": {
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "user.name": "tflenderson" } },
+              { "term": { "source.ip": "45.77.65.211" } },
+              { "term": { "event.outcome": "success" } }
+            ]
+          }
+        }
+      },
+      "show_fields": ["@timestamp", "event.category", "event.action", "host.name", "process.name", "process.command_line"],
+      "dsl": {
+        "size": 100,
+        "sort": [{ "@timestamp": "asc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "related.user": "tflenderson" } },
+              { "range": { "@timestamp": { "gte": "{{ANCHOR-5m}}", "lte": "{{ANCHOR+2h}}" } } }
+            ]
+          }
+        },
+        "aggs": { "by_category": { "terms": { "field": "event.category", "size": 10 } } }
+      }
+    },
+    {
+      "id": "Q06",
+      "title": "All activity on a host",
+      "scenario": "A - pivot: same device",
+      "requirement": "Search for activity on a host",
+      "description": "Every event recorded on reception.dmevals.local, broken down by category and action.",
+      "kql": "host.name : \"reception.dmevals.local\"",
+      "min_hits": 5,
+      "validate": true,
+      "show_fields": ["@timestamp", "event.category", "event.action", "user.name", "process.name"],
+      "dsl": {
+        "size": 10,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": { "term": { "host.name": "reception.dmevals.local" } },
+        "aggs": {
+          "by_action": { "terms": { "field": "event.action", "size": 15 } },
+          "by_user": { "terms": { "field": "user.name", "size": 10 } }
+        }
+      }
+    },
+    {
+      "id": "Q07",
+      "title": "Related devices - every host a user appears on",
+      "scenario": "A - pivot: related devices",
+      "requirement": "Activity from related devices",
+      "description": "Which machines this account has touched, and how recently. Uses related.hosts so a host is matched whether it was the event's own host, the logon source workstation, or a DNS name that was resolved.",
+      "kql": "related.user : \"tflenderson\"",
+      "min_hits": 3,
+      "validate": true,
+      "dsl": {
+        "size": 0,
+        "query": { "term": { "related.user": "tflenderson" } },
+        "aggs": {
+          "hosts": {
+            "terms": { "field": "host.name", "size": 20 },
+            "aggs": { "last_seen": { "max": { "field": "@timestamp" } } }
+          }
+        }
+      }
+    },
+    {
+      "id": "Q08",
+      "title": "Similar suspicious login activity for other users",
+      "scenario": "A - pivot: same pattern, other users",
+      "requirement": "Similar suspicious login activity for other users",
+      "description": "Accounts that saw failed logons from a non-RFC1918 address, ranked by failure count. Finds the rest of the spray without knowing the attacker IP up front.",
+      "kql": "event.category : \"authentication\" and event.outcome : \"failure\" and not source.ip : (10.0.0.0/8 or 172.16.0.0/12 or 192.168.0.0/16)",
+      "min_hits": 10,
+      "validate": true,
+      "dsl": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "authentication" } },
+              { "term": { "event.outcome": "failure" } },
+              { "exists": { "field": "source.ip" } }
+            ],
+            "must_not": [
+              { "term": { "source.ip": "10.0.0.0/8" } },
+              { "term": { "source.ip": "172.16.0.0/12" } },
+              { "term": { "source.ip": "192.168.0.0/16" } },
+              { "term": { "source.ip": "127.0.0.0/8" } }
+            ]
+          }
+        },
+        "aggs": {
+          "targeted_users": {
+            "terms": { "field": "user.name", "size": 25, "order": { "_count": "desc" } },
+            "aggs": {
+              "source_ips": { "terms": { "field": "source.ip", "size": 5 } },
+              "first_seen": { "min": { "field": "@timestamp" } },
+              "last_seen": { "max": { "field": "@timestamp" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "Q09",
+      "title": "All PowerShell activity",
+      "scenario": "B - suspicious PowerShell",
+      "requirement": "Search for PowerShell activity",
+      "description": "Script-block logging, pipeline execution and PowerShell process starts, across every channel that records them.",
+      "kql": "event.dataset : (\"windows.powershell\" or \"windows.powershell_operational\") or process.name : \"powershell.exe\"",
+      "min_hits": 100,
+      "validate": true,
+      "show_fields": ["@timestamp", "user.name", "host.name", "event.action", "powershell.file.script_block_text"],
+      "dsl": {
+        "size": 5,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "should": [
+              { "terms": { "event.dataset": ["windows.powershell", "windows.powershell_operational"] } },
+              { "term": { "process.name": "powershell.exe" } }
+            ],
+            "minimum_should_match": 1
+          }
+        },
+        "aggs": {
+          "by_dataset": { "terms": { "field": "event.dataset", "size": 5 } },
+          "by_user": { "terms": { "field": "user.name", "size": 10 } }
+        }
+      }
+    },
+    {
+      "id": "Q10",
+      "title": "PowerShell executions by a specific user",
+      "scenario": "B - pivot: same user",
+      "requirement": "Other PowerShell executions by the same user",
+      "description": "Every PowerShell event attributable to pbeesly, the account compromised in the APT29 capture.",
+      "kql": "user.name : \"pbeesly\" and event.dataset : (\"windows.powershell\" or \"windows.powershell_operational\")",
+      "min_hits": 50,
+      "validate": true,
+      "show_fields": ["@timestamp", "host.name", "event.action", "powershell.command.value"],
+      "dsl": {
+        "size": 10,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "related.user": "pbeesly" } },
+              { "terms": { "event.dataset": ["windows.powershell", "windows.powershell_operational"] } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "Q11",
+      "title": "PowerShell executions on the same host",
+      "scenario": "B - pivot: same host",
+      "requirement": "Other PowerShell executions on the same host",
+      "description": "PowerShell on scranton.dmevals.local, whoever ran it.",
+      "kql": "host.name : \"scranton.dmevals.local\" and event.dataset : (\"windows.powershell\" or \"windows.powershell_operational\")",
+      "min_hits": 50,
+      "validate": true,
+      "dsl": {
+        "size": 5,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "host.name": "scranton.dmevals.local" } },
+              { "terms": { "event.dataset": ["windows.powershell", "windows.powershell_operational"] } }
+            ]
+          }
+        },
+        "aggs": { "by_user": { "terms": { "field": "user.name", "size": 10 } } }
+      }
+    },
+    {
+      "id": "Q12",
+      "title": "PowerShell within a configurable time window",
+      "scenario": "B - pivot: time window",
+      "requirement": "PowerShell executions within a configurable time window",
+      "description": "PowerShell in the 30 minutes on either side of the first suspicious script block. Change the offsets to widen or narrow the pivot.",
+      "kql": "event.dataset : \"windows.powershell_operational\" and @timestamp >= \"{{ANCHOR-30m}}\" and @timestamp <= \"{{ANCHOR+30m}}\"",
+      "min_hits": 2,
+      "validate": true,
+      "anchor": {
+        "query": { "wildcard": { "powershell.file.script_block_text": { "value": "*DownloadString*", "case_insensitive": true } } }
+      },
+      "show_fields": ["@timestamp", "user.name", "host.name", "powershell.file.script_block_text"],
+      "dsl": {
+        "size": 50,
+        "sort": [{ "@timestamp": "asc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "terms": { "event.dataset": ["windows.powershell", "windows.powershell_operational"] } },
+              { "range": { "@timestamp": { "gte": "{{ANCHOR-30m}}", "lte": "{{ANCHOR+30m}}" } } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "Q13",
+      "title": "Parent/child process relationships - children of a process",
+      "scenario": "B - pivot: process tree (down)",
+      "requirement": "Search for parent/child process relationships",
+      "description": "Direct children of powershell.exe, keyed on process.parent.name. In the product this is keyed on process.parent.entity_id, which is exact.",
+      "kql": "event.category : \"process\" and event.type : \"start\" and process.parent.name : \"powershell.exe\"",
+      "min_hits": 1,
+      "validate": true,
+      "show_fields": ["@timestamp", "host.name", "user.name", "process.name", "process.command_line", "process.parent.name", "process.parent.pid"],
+      "dsl": {
+        "size": 25,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "process" } },
+              { "term": { "event.type": "start" } },
+              { "term": { "process.parent.name": "powershell.exe" } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "Q14",
+      "title": "Parent/child process relationships - the full tree around one process",
+      "scenario": "B - pivot: process tree (up and down)",
+      "requirement": "Parent/child process tree",
+      "description": "One request that returns the process itself, its parent, and its children, by matching an entity id in either the process or the parent position. This is the exact query the product's 'process tree' pivot should emit.",
+      "kql": "process.entity_id : \"<GUID>\" or process.parent.entity_id : \"<GUID>\"",
+      "min_hits": 2,
+      "validate": true,
+      "anchor": {
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "process" } },
+              { "term": { "process.name": "powershell.exe" } },
+              { "exists": { "field": "process.entity_id" } },
+              { "exists": { "field": "process.parent.entity_id" } }
+            ]
+          }
+        },
+        "capture": { "entity_id": "process.entity_id" }
+      },
+      "show_fields": ["@timestamp", "process.name", "process.pid", "process.parent.name", "process.parent.pid", "process.command_line"],
+      "dsl": {
+        "size": 50,
+        "sort": [{ "@timestamp": "asc" }],
+        "query": {
+          "bool": {
+            "should": [
+              { "term": { "process.entity_id": "{{CAPTURE:entity_id}}" } },
+              { "term": { "process.parent.entity_id": "{{CAPTURE:entity_id}}" } }
+            ],
+            "minimum_should_match": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "Q15",
+      "title": "Process execution by a user",
+      "scenario": "B - pivot: related process executions",
+      "requirement": "Search for process execution by a user",
+      "description": "Every process pbeesly started, with the command line and parent. Covers both Sysmon event 1 and Security event 4688.",
+      "kql": "event.category : \"process\" and event.type : \"start\" and user.name : \"pbeesly\"",
+      "min_hits": 20,
+      "validate": true,
+      "show_fields": ["@timestamp", "host.name", "process.name", "process.command_line", "process.parent.name", "process.hash.sha256"],
+      "dsl": {
+        "size": 25,
+        "sort": [{ "@timestamp": "asc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "event.category": "process" } },
+              { "term": { "event.type": "start" } },
+              { "term": { "related.user": "pbeesly" } }
+            ]
+          }
+        },
+        "aggs": { "executables": { "terms": { "field": "process.name", "size": 20 } } }
+      }
+    },
+    {
+      "id": "Q16",
+      "title": "Network activity associated with a host",
+      "scenario": "B - pivot: network activity for the host",
+      "requirement": "Search for network activity associated with a host",
+      "description": "Outbound connections and DNS lookups from scranton.dmevals.local, with the destinations it contacted.",
+      "kql": "host.name : \"scranton.dmevals.local\" and event.category : \"network\"",
+      "min_hits": 20,
+      "validate": true,
+      "show_fields": ["@timestamp", "process.name", "source.ip", "destination.ip", "destination.port", "network.transport", "dns.question.name"],
+      "dsl": {
+        "size": 10,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "filter": [
+              { "term": { "host.name": "scranton.dmevals.local" } },
+              { "term": { "event.category": "network" } }
+            ]
+          }
+        },
+        "aggs": {
+          "destinations": { "terms": { "field": "destination.ip", "size": 15 } },
+          "dns_names": { "terms": { "field": "dns.question.name", "size": 15 } },
+          "processes": { "terms": { "field": "process.name", "size": 10 } }
+        }
+      }
+    },
+    {
+      "id": "Q17",
+      "title": "Every event involving an IP address",
+      "scenario": "A/B - pivot: IP address",
+      "requirement": "Search for events involving an IP address",
+      "description": "One term on related.ip catches the address whether it appeared as source, destination or a resolved DNS answer. This is why the loader populates related.* -- it turns three queries into one.",
+      "kql": "related.ip : \"45.77.65.211\"",
+      "min_hits": 10,
+      "validate": true,
+      "show_fields": ["@timestamp", "event.category", "event.action", "user.name", "host.name", "source.ip", "destination.ip"],
+      "dsl": {
+        "size": 10,
+        "sort": [{ "@timestamp": "asc" }],
+        "query": { "term": { "related.ip": "45.77.65.211" } },
+        "aggs": {
+          "by_category": { "terms": { "field": "event.category", "size": 10 } },
+          "by_host": { "terms": { "field": "host.name", "size": 10 } }
+        }
+      }
+    },
+    {
+      "id": "Q18",
+      "title": "DNS resolutions and the processes that made them",
+      "scenario": "B - pivot: network activity for the process",
+      "requirement": "DNS/network activity where available",
+      "description": "Sysmon event 22 DNS queries, joined to the requesting process. Useful for spotting a script-interpreter resolving an unfamiliar domain.",
+      "kql": "dns.question.name : * and not process.name : (\"svchost.exe\" or \"dns.exe\")",
+      "min_hits": 10,
+      "validate": true,
+      "show_fields": ["@timestamp", "host.name", "user.name", "process.name", "dns.question.name", "dns.resolved_ip"],
+      "dsl": {
+        "size": 15,
+        "sort": [{ "@timestamp": "desc" }],
+        "query": {
+          "bool": {
+            "filter": [{ "exists": { "field": "dns.question.name" } }],
+            "must_not": [{ "terms": { "process.name": ["svchost.exe", "dns.exe"] } }]
+          }
+        },
+        "aggs": { "queried": { "terms": { "field": "dns.question.name", "size": 20 } } }
+      }
+    },
+    {
+      "id": "Q19",
+      "title": "File / hash pivot",
+      "scenario": "B - pivot: related artefacts",
+      "requirement": "File/hash information where available",
+      "description": "Everything that references the SHA-256 of the APT29 first-stage payload, across process creation, file writes and image loads.",
+      "kql": "related.hash : \"0df38a55d940f498478eb03683c94d4584236e100125b526a67650ba54df4ae4\"",
+      "min_hits": 1,
+      "validate": true,
+      "show_fields": ["@timestamp", "event.action", "host.name", "user.name", "process.name", "process.executable", "file.path"],
+      "dsl": {
+        "size": 20,
+        "sort": [{ "@timestamp": "asc" }],
+        "query": {
+          "term": {
+            "related.hash": "0df38a55d940f498478eb03683c94d4584236e100125b526a67650ba54df4ae4"
+          }
+        }
+      }
+    },
+    {
+      "id": "Q20",
+      "title": "Similar activity across other users - encoded PowerShell",
+      "scenario": "B - pivot: same pattern, other users",
+      "requirement": "Search for similar activity across other users",
+      "description": "Find every account running base64-encoded PowerShell, on any host. Matches on the command line (a wildcard field, so leading-wildcard matching is cheap) and on script-block text.",
+      "kql": "process.command_line : *-Enc* or process.command_line : *-EncodedCommand* or powershell.file.script_block_text : *FromBase64String*",
+      "min_hits": 2,
+      "validate": true,
+      "show_fields": ["@timestamp", "user.name", "host.name", "process.command_line"],
+      "dsl": {
+        "size": 20,
+        "sort": [{ "@timestamp": "asc" }],
+        "query": {
+          "bool": {
+            "should": [
+              { "wildcard": { "process.command_line": { "value": "*-enc *", "case_insensitive": true } } },
+              { "wildcard": { "process.command_line": { "value": "*-encodedcommand*", "case_insensitive": true } } },
+              { "wildcard": { "powershell.file.script_block_text": { "value": "*frombase64string*", "case_insensitive": true } } },
+              { "wildcard": { "powershell.file.script_block_text": { "value": "*downloadstring*", "case_insensitive": true } } }
+            ],
+            "minimum_should_match": 1
+          }
+        },
+        "aggs": {
+          "users": { "terms": { "field": "user.name", "size": 15 } },
+          "hosts": { "terms": { "field": "host.name", "size": 15 } }
+        }
+      }
+    },
+    {
+      "id": "Q21",
+      "title": "Large result set - page 1 of a deep scroll",
+      "scenario": "Non-functional: pagination",
+      "requirement": "Pagination / sorting / result limits",
+      "description": "A deliberately broad query returning a large total. Sorted on a tiebreaker (@timestamp plus _shard_doc) so search_after can page through it consistently. `track_total_hits` is capped rather than exact, which is what a production backend should do.",
+      "kql": "*",
+      "min_hits": 1000,
+      "validate": true,
+      "dsl": {
+        "size": 100,
+        "track_total_hits": 50000,
+        "sort": [{ "@timestamp": "desc" }, { "event.id": "asc" }],
+        "query": { "match_all": {} }
+      }
+    },
+    {
+      "id": "Q22",
+      "title": "Corpus shape - what is actually in here",
+      "scenario": "Non-functional: exploration",
+      "requirement": "Event types available",
+      "description": "A single aggregation-only request that describes the whole corpus: datasets, categories, actions, users, hosts and the time span. Useful as the product's 'what can I query?' introspection call.",
+      "min_hits": 0,
+      "validate": true,
+      "dsl": {
+        "size": 0,
+        "track_total_hits": true,
+        "query": { "match_all": {} },
+        "aggs": {
+          "datasets": { "terms": { "field": "soc.dataset", "size": 10 } },
+          "event_datasets": { "terms": { "field": "event.dataset", "size": 15 } },
+          "categories": { "terms": { "field": "event.category", "size": 20 } },
+          "actions": { "terms": { "field": "event.action", "size": 25 } },
+          "users": { "terms": { "field": "user.name", "size": 20 } },
+          "hosts": { "terms": { "field": "host.name", "size": 20 } },
+          "span": { "stats": { "field": "@timestamp" } }
+        }
+      }
+    }
+  ]
+}

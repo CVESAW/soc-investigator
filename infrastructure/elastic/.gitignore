@@ -1,0 +1,16 @@
+# Local secrets. Never commit. Use .env.example as the template.
+.env
+.env.local
+*.env.bak
+
+# Downloaded dataset archives and the extraction manifest. These are large
+# (14 MB - 43 MB compressed, up to 1.7 GB uncompressed) and are re-fetchable
+# and checksum-verified by `scripts/soc_elastic.py download`.
+data/*
+!data/.gitkeep
+
+# Any certificates generated when running the optional TLS profile.
+config/certs/
+
+__pycache__/
+*.pyc

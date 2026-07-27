@@ -1,0 +1,19 @@
+# backend
+backend/.env
+backend/.venv/
+# All runtime state & secrets live under backend/data (db, WAL, and the
+# secret.key that decrypts stored connector credentials). Never commit any of it.
+backend/data/*
+!backend/data/.gitkeep
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# elastic (its own .gitignore covers data/ and .env too)
+infrastructure/elastic/.env
+infrastructure/elastic/data/*.zip
