@@ -23,12 +23,20 @@ export default function App() {
   const [showExport, setShowExport] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [connections, setConnections] = useState<Connection[]>([]);
+  const [autoOnEvent, setAutoOnEvent] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const loadAutomationFlag = useCallback(() => {
+    api.getAppSettings()
+      .then((s) => setAutoOnEvent(Boolean(s.values.auto_run_on_new_event)))
+      .catch(() => {});
+  }, []);
 
   const refreshHealthAndConnections = useCallback(() => {
     api.health().then(setHealth).catch(() => {});
     api.listConnections().then(setConnections).catch(() => {});
-  }, []);
+    loadAutomationFlag();
+  }, [loadAutomationFlag]);
 
   // ---- bottom dock (Wireshark-style detail tabs) ----
   const [resultTabs, setResultTabs] = useState<ResultsTabSpec[]>([]);
@@ -71,6 +79,7 @@ export default function App() {
     api.health().then(setHealth).catch(() =>
       notify("Backend unreachable. Is the FastAPI server running on :8000?", true));
     api.listConnections().then(setConnections).catch(() => {});
+    loadAutomationFlag();
     guard(() => api.listInvestigations()).then((list) => {
       if (list) {
         setInvestigations(list);
@@ -123,6 +132,27 @@ export default function App() {
       await refreshTimeline(current.id);
       selectEvent(ev.id);
       notify(`Event normalized and added: ${ev.activity || ev.event_type || "event"}`);
+      if (autoOnEvent) {
+        notify("Automation enabled — investigating the new event…");
+        await runAuto("configured");
+      }
+    }
+  };
+
+  const runAuto = async (mode: "full" | "configured") => {
+    if (!current) return;
+    setBusy(true);
+    const r = await guard(() => api.autoRun(current.id, mode));
+    setBusy(false);
+    if (r) {
+      await refreshTimeline(current.id);
+      const bits = [`${r.generated} generated`, `${r.executed} run`,
+        `${r.evaluated} evaluated`];
+      if (r.pivots_accepted) bits.push(`${r.pivots_accepted} pivots`);
+      let msg = `Auto-investigate: ${bits.join(" · ")}.`;
+      if (r.capped) msg += " Query cap reached — run again to continue.";
+      if (r.errors.length) msg += ` ${r.errors.length} step(s) errored.`;
+      notify(msg, r.errors.length > 0);
     }
   };
 
@@ -303,6 +333,7 @@ export default function App() {
                     selectedId={selectedEventId}
                     onSelect={selectEvent}
                     onGenerate={onGenerate}
+                    onAutoRun={() => runAuto("full")}
                     busy={busy}
                     uncovered={current.counts.uncovered_intents || 0}
                   />
@@ -352,7 +383,7 @@ export default function App() {
       )}
       {showSettings && (
         <Settings
-          onClose={() => setShowSettings(false)}
+          onClose={() => { setShowSettings(false); loadAutomationFlag(); }}
           onConnectionsChanged={refreshHealthAndConnections}
           notify={notify}
           guard={guard}

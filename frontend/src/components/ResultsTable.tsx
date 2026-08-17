@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
-import type { Evaluation, QueryResult, ResultsPage } from "../api/types";
+import type { Evaluation, QueryResult, ResultsPage, Verdict } from "../api/types";
 import { Spinner, categoryBadge, fmtTime, outcomeBadge } from "./ui";
 import { Column, DataTable } from "./DataTable";
 
-// Dock tab content: Timeline-Explorer-style table over one execution's results,
-// with checkbox selection -> add to timeline, and a Wireshark-style detail
-// panel for the clicked row.
+// Dock tab content: Timeline-Explorer-style table over one execution's results.
+// After evaluation each row carries a verdict (Relevant / Relevant, new finding
+// / Irrelevant) that the analyst can change inline; "Add all relevant" promotes
+// every relevant row to the timeline.
 
 interface Props {
   executionId: string;
@@ -18,6 +19,15 @@ interface Props {
 
 const PAGE = 200;
 
+const VERDICT_LABEL: Record<Verdict, string> = {
+  relevant: "Relevant Similar Finding",
+  relevant_new: "Relevant New Finding",
+  irrelevant: "Irrelevant",
+};
+const VERDICT_CLASS: Record<Verdict, string> = {
+  relevant: "v-rel", relevant_new: "v-new", irrelevant: "v-irr",
+};
+
 export function ResultsTable(props: Props) {
   const { executionId, investigationId, guard, notify, onTimelineChanged } = props;
   const [page, setPage] = useState(1);
@@ -26,8 +36,12 @@ export function ResultsTable(props: Props) {
   const [loading, setLoading] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [adding, setAdding] = useState(false);
+  const [addingRelevant, setAddingRelevant] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [detail, setDetail] = useState<QueryResult | null>(null);
+  // Optimistic verdict overrides until the next reload reflects the server.
+  const [overrides, setOverrides] = useState<Map<string, Verdict | null>>(new Map());
 
   const load = async (p: number, f: string) => {
     setLoading(true);
@@ -35,7 +49,7 @@ export function ResultsTable(props: Props) {
     if (f) params.q = f;
     const r = await guard(() => api.getResults(executionId, params));
     setLoading(false);
-    if (r) setData(r);
+    if (r) { setData(r); setOverrides(new Map()); }
   };
 
   useEffect(() => {
@@ -44,26 +58,31 @@ export function ResultsTable(props: Props) {
     setFilter("");
     setPicked(new Set());
     setDetail(null);
-    // The evaluation (when one exists) marks recommended-evidence rows.
     api.getEvaluation(executionId).then(setEvaluation).catch(() => setEvaluation(null));
     // eslint-disable-next-line
   }, [executionId]);
 
-  const recommended = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const r of evaluation?.recommended_evidence || []) m.set(r.result_id, r.reason);
-    return m;
-  }, [evaluation]);
+  const results = data?.results || [];
+  const verdictOf = (r: QueryResult): Verdict | null =>
+    overrides.has(r.id) ? overrides.get(r.id)! : r.verdict;
+  const evaluated = !!evaluation || results.some((r) => r.verdict != null);
 
   const doFilter = (f: string) => { setFilter(f); setPage(1); load(1, f); };
   const goPage = (p: number) => { setPage(p); load(p, filter); };
 
-  const toggle = (id: string) => {
-    setPicked((prev) => {
-      const n = new Set(prev);
-      n.has(id) ? n.delete(id) : n.add(id);
-      return n;
-    });
+  const toggle = (id: string) => setPicked((prev) => {
+    const n = new Set(prev);
+    n.has(id) ? n.delete(id) : n.add(id);
+    return n;
+  });
+
+  const setVerdict = async (r: QueryResult, v: Verdict | null) => {
+    setOverrides((prev) => new Map(prev).set(r.id, v));
+    const ok = await guard(() => api.setResultVerdict(r.id, v));
+    if (!ok) {
+      setOverrides((prev) => { const n = new Map(prev); n.delete(r.id); return n; });
+      notify("Could not save the verdict.", true);
+    }
   };
 
   const addSelected = async () => {
@@ -79,21 +98,66 @@ export function ResultsTable(props: Props) {
     }
   };
 
-  const results = data?.results || [];
+  const aiReview = async () => {
+    setReviewing(true);
+    const r = await guard(() => api.aiReviewAll(executionId));
+    setReviewing(false);
+    if (r) {
+      notify(`AI reviewed ${r.reviewed} row(s) via ${r.provider}: ` +
+        `${r.relevant_new} new · ${r.relevant} similar · ${r.irrelevant} irrelevant.`);
+      // reload evaluation (for the tally) and the rows (for verdicts)
+      api.getEvaluation(executionId).then(setEvaluation).catch(() => {});
+      load(page, filter);
+    }
+  };
+
+  const addAllRelevant = async () => {
+    setAddingRelevant(true);
+    const r = await guard(() => api.addRelevantToTimeline(executionId));
+    setAddingRelevant(false);
+    if (r) {
+      notify(r.added
+        ? `Added ${r.added} relevant event(s) to the timeline.`
+        : "No new relevant events to add.");
+      onTimelineChanged();
+      load(page, filter);
+    }
+  };
 
   const columns: Column<QueryResult>[] = useMemo(() => [
     {
-      key: "_pick", label: "", width: 30, sortable: false,
+      key: "_pick", label: "", width: 28, sortable: false,
       render: (r) => (
-        <input
-          type="checkbox"
-          checked={picked.has(r.id)}
-          disabled={!!r.added_event_id}
+        <input type="checkbox" checked={picked.has(r.id)} disabled={!!r.added_event_id}
           title={r.added_event_id ? "already on timeline" : "select"}
-          onClick={(e) => e.stopPropagation()}
-          onChange={() => toggle(r.id)}
-        />
+          onClick={(e) => e.stopPropagation()} onChange={() => toggle(r.id)} />
       ),
+    },
+    {
+      key: "_verdict", label: "Evaluation", width: 172, sortable: true,
+      sortValue: (r) => verdictOf(r) || "zzz",
+      render: (r) => {
+        const v = verdictOf(r);
+        return (
+          <select
+            className={`verdict-select ${v ? VERDICT_CLASS[v] : ""}`}
+            value={v || ""}
+            title={r.added_event_id ? "already on timeline" : "set evaluation"}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => setVerdict(r, (e.target.value || null) as Verdict | null)}
+          >
+            <option value="">— unrated</option>
+            <option value="relevant_new">{VERDICT_LABEL.relevant_new}</option>
+            <option value="relevant">{VERDICT_LABEL.relevant}</option>
+            <option value="irrelevant">{VERDICT_LABEL.irrelevant}</option>
+          </select>
+        );
+      },
+    },
+    {
+      key: "_tl", label: "", width: 30, sortable: false,
+      title: (r) => r.added_event_id ? "on timeline" : undefined,
+      render: (r) => r.added_event_id ? <span className="badge good" title="on timeline">✓</span> : null,
     },
     {
       key: "timestamp", label: "Time (UTC)", width: 150, mono: true,
@@ -104,12 +168,12 @@ export function ResultsTable(props: Props) {
       },
     },
     {
-      key: "event_type", label: "Type", width: 110,
+      key: "event_type", label: "Type", width: 105,
       sortValue: (r) => String(r.summary.event_type || ""),
       render: (r) => categoryBadge((r.summary.event_type as string) || null),
     },
     {
-      key: "activity", label: "Activity", width: 260,
+      key: "activity", label: "Activity", width: 250,
       sortValue: (r) => String(r.summary.activity || r.summary.event_action || ""),
       render: (r) => <>{r.summary.activity || r.summary.event_action || "event"}</>,
       title: (r) => String(r.summary.activity || r.summary.event_action || ""),
@@ -130,24 +194,14 @@ export function ResultsTable(props: Props) {
       sortValue: (r) => String(r.summary.outcome || ""),
       render: (r) => outcomeBadge((r.summary.outcome as string) || null),
     },
-    {
-      key: "_status", label: "Status", width: 150, sortable: false,
-      render: (r) => (
-        <>
-          {recommended.has(r.id) &&
-            <span className="badge ai" title={recommended.get(r.id)}>✦ recommended</span>}
-          {r.added_event_id &&
-            <span className="badge good" style={{ marginLeft: 4 }}>on timeline</span>}
-        </>
-      ),
-    },
-  ], [picked, recommended]);
+  ], [picked, overrides]);
 
   if (!data && loading)
     return <div className="empty hint" style={{ flex: 1 }}><Spinner /> loading results…</div>;
   if (!data) return null;
 
   const totalPages = Math.max(1, Math.ceil(data.filtered_total / PAGE));
+  const counts = evaluation?.verdict_counts;
 
   return (
     <div className="dock-split">
@@ -156,15 +210,34 @@ export function ResultsTable(props: Props) {
           <span className="count">
             {data.filtered_total.toLocaleString()} stored
             {data.backend_total_hits != null && data.backend_total_hits > data.stored_total &&
-              ` · ${data.backend_total_hits.toLocaleString()}${data.backend_total_is_exact ? "" : "+"} total in SIEM`}
+              ` · ${data.backend_total_hits.toLocaleString()}${data.backend_total_is_exact ? "" : "+"} in SIEM`}
             {data.partial && " · partial"}
           </span>
+          {counts && (
+            <span className="verdict-tally hint">
+              <span className="v-new">{counts.relevant_new} new</span> ·
+              <span className="v-rel"> {counts.relevant} similar</span> ·
+              <span className="v-irr"> {counts.irrelevant} irrelevant</span>
+            </span>
+          )}
+          {results.length > 0 && (
+            <button className="sm" disabled={reviewing} onClick={aiReview}
+              title="Have the AI review EVERY result row for relevance — batched, so it covers the whole result set beyond the summary evaluation's row sample.">
+              {reviewing ? <Spinner /> : "✦"} AI-review every line
+            </button>
+          )}
+          {evaluated && (
+            <button className="good sm" disabled={addingRelevant} onClick={addAllRelevant}
+              title="Promote every row marked a relevant finding (new or similar) that is not already on the timeline">
+              {addingRelevant ? <Spinner /> : "✓"} Add all relevant to timeline
+            </button>
+          )}
           {picked.size > 0 && (
             <>
               <span className="badge">{picked.size} selected</span>
               <button className="ghost sm" onClick={() => setPicked(new Set())}>clear</button>
               <button className="primary sm" disabled={adding} onClick={addSelected}>
-                {adding ? <Spinner /> : "＋"} Add selected to timeline
+                {adding ? <Spinner /> : "＋"} Add selected
               </button>
             </>
           )}
@@ -176,7 +249,7 @@ export function ResultsTable(props: Props) {
               <button className="sm" disabled={page >= totalPages} onClick={() => goPage(page + 1)}>›</button>
             </span>
           )}
-          <input style={{ width: 200 }} placeholder="filter results…" value={filter}
+          <input style={{ width: 190 }} placeholder="filter results…" value={filter}
             onChange={(e) => doFilter(e.target.value)} />
         </div>
         <DataTable
@@ -185,13 +258,15 @@ export function ResultsTable(props: Props) {
           rowKey={(r) => r.id}
           selectedKey={detail?.id || null}
           onRowClick={(r) => setDetail(detail?.id === r.id ? null : r)}
-          rowClassName={(r) =>
-            `${r.added_event_id ? "added" : ""} ${picked.has(r.id) ? "picked" : ""} ${recommended.has(r.id) ? "recommended" : ""}`}
+          rowClassName={(r) => {
+            const v = verdictOf(r);
+            return `${r.added_event_id ? "added" : ""} ${picked.has(r.id) ? "picked" : ""} ${v ? "verdict-" + v : ""}`;
+          }}
           defaultSort={{ key: "timestamp", dir: "asc" }}
           empty={`No results${filter ? " match the filter" : ""}.`}
         />
       </div>
-      {detail && <ResultDetail result={detail} onClose={() => setDetail(null)} />}
+      {detail && <ResultDetail result={detail} verdict={verdictOf(detail)} onClose={() => setDetail(null)} />}
     </div>
   );
 }
@@ -206,9 +281,10 @@ function sumCol(key: string, label: string, width: number): Column<QueryResult> 
 }
 
 // Right-hand detail panel for one clicked result (all fields + verbatim raw).
-function ResultDetail({ result, onClose }: { result: QueryResult; onClose: () => void }) {
+function ResultDetail({ result, verdict, onClose }: {
+  result: QueryResult; verdict: Verdict | null; onClose: () => void;
+}) {
   const [raw, setRaw] = useState<string | null>(null);
-
   useEffect(() => {
     setRaw(null);
     api.getResult(result.id)
@@ -220,7 +296,7 @@ function ResultDetail({ result, onClose }: { result: QueryResult; onClose: () =>
     <div className="result-detail">
       <div className="flex" style={{ marginBottom: 8 }}>
         <b style={{ fontSize: 12, flex: 1 }}>Result fields</b>
-        {result.source_ref && <span className="hint mono" title={result.source_ref}>src</span>}
+        {verdict && <span className={`badge ${VERDICT_CLASS[verdict]}`}>{VERDICT_LABEL[verdict]}</span>}
         <button className="ghost sm" onClick={onClose}>✕</button>
       </div>
       <div className="kvlist">

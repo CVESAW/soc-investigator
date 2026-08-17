@@ -213,8 +213,33 @@ a { color: var(--accent); text-decoration: none; }
 .dtable-row.selected { background: var(--bg-3); box-shadow: inset 3px 0 0 var(--accent); }
 .dtable-row.picked { background: rgba(76,141,255,.08); }
 .dtable-row.added { opacity: .5; }
-.dtable-row.recommended { box-shadow: inset 3px 0 0 var(--ai); }
-.dtable-row.recommended.selected { box-shadow: inset 3px 0 0 var(--accent); }
+/* per-row evaluation verdict tinting */
+.dtable-row.verdict-relevant_new { box-shadow: inset 3px 0 0 var(--ai); }
+.dtable-row.verdict-relevant { box-shadow: inset 3px 0 0 var(--good); }
+.dtable-row.verdict-irrelevant { opacity: .5; }
+.dtable-row.verdict-relevant_new.selected,
+.dtable-row.verdict-relevant.selected { box-shadow: inset 3px 0 0 var(--accent); }
+
+/* inline verdict dropdown in the results table */
+.verdict-select {
+  width: 100%; padding: 1px 4px; font-size: 10.5px; border-radius: 4px;
+  border: 1px solid var(--border); background: var(--bg-input); color: var(--text-1);
+}
+.verdict-select.v-new { color: var(--ai); border-color: rgba(168,111,240,.5); }
+.verdict-select.v-rel { color: var(--good); border-color: rgba(53,196,138,.5); }
+.verdict-select.v-irr { color: var(--text-2); }
+
+/* verdict badges + tally colours */
+.badge.v-new { background: rgba(168,111,240,.15); color: var(--ai); border-color: rgba(168,111,240,.4); }
+.badge.v-rel { background: rgba(53,196,138,.15); color: var(--good); border-color: rgba(53,196,138,.35); }
+.badge.v-irr { background: rgba(107,118,136,.15); color: var(--low); }
+.verdict-tally { white-space: nowrap; }
+.verdict-tally .v-new { color: var(--ai); }
+.verdict-tally .v-rel { color: var(--good); }
+.verdict-tally .v-irr { color: var(--text-2); }
+.eval .hint .v-new { color: var(--ai); }
+.eval .hint .v-rel { color: var(--good); }
+.eval .hint .v-irr { color: var(--text-2); }
 .dtable-td {
   padding: 0 8px; font-size: 12px; color: var(--text-1);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

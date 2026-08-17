@@ -66,6 +66,10 @@ export const api = {
   generate: (invId: string, scope: "new" | "all") =>
     req<{ scope: string; created: Query[]; count: number }>(
       "POST", `/api/investigations/${invId}/generate`, { scope }),
+  autoRun: (invId: string, mode: "full" | "configured" = "full") =>
+    req<{ generated: number; executed: number; evaluated: number;
+          pivots_accepted: number; errors: string[]; capped: boolean }>(
+      "POST", `/api/investigations/${invId}/auto-run`, { mode }),
   listQueries: (invId: string) =>
     req<Query[]>("GET", `/api/investigations/${invId}/queries`),
   getQuery: (queryId: string) => req<Query>("GET", `/api/queries/${queryId}`),
@@ -91,9 +95,19 @@ export const api = {
   },
   getResult: (resultId: string) =>
     req<import("./types").QueryResult>("GET", `/api/results/${resultId}`),
+  setResultVerdict: (resultId: string, verdict: import("./types").Verdict | null) =>
+    req<import("./types").QueryResult>(
+      "PATCH", `/api/results/${resultId}/verdict`, { verdict }),
+  addRelevantToTimeline: (executionId: string) =>
+    req<{ added: number }>(
+      "POST", `/api/executions/${executionId}/add-relevant`),
 
   evaluate: (executionId: string) =>
     req<Evaluation>("POST", `/api/executions/${executionId}/evaluate`),
+  aiReviewAll: (executionId: string) =>
+    req<{ reviewed: number; provider: string; relevant_new: number;
+          relevant: number; irrelevant: number }>(
+      "POST", `/api/executions/${executionId}/ai-review`),
   getEvaluation: (executionId: string) =>
     req<Evaluation>("GET", `/api/executions/${executionId}/evaluation`),
 

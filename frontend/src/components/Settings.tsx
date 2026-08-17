@@ -12,11 +12,12 @@ interface Props {
   guard: <T>(fn: () => Promise<T>) => Promise<T | undefined>;
 }
 
-type Section = "connectors" | "ai" | "execution" | "defaults" | "about";
+type Section = "connectors" | "ai" | "automation" | "execution" | "defaults" | "about";
 
 const SECTIONS: { key: Section; label: string; icon: string }[] = [
   { key: "connectors", label: "Data Connectors", icon: "🔌" },
   { key: "ai", label: "Analysis Engine", icon: "✦" },
+  { key: "automation", label: "Automation", icon: "⚡" },
   { key: "execution", label: "Query Execution & Safety", icon: "⚙" },
   { key: "defaults", label: "Investigation Defaults", icon: "🎯" },
   { key: "about", label: "About / Diagnostics", icon: "ⓘ" },
@@ -48,7 +49,7 @@ export function Settings({ onClose, onConnectionsChanged, notify, guard }: Props
               notify={notify} guard={guard}
               onChanged={onConnectionsChanged} />
           )}
-          {(section === "ai" || section === "execution" || section === "defaults") && (
+          {(section === "ai" || section === "automation" || section === "execution" || section === "defaults") && (
             <AppSettingsSection group={section} notify={notify} guard={guard} />
           )}
           {section === "about" && <AboutSection guard={guard} />}
@@ -301,9 +302,24 @@ function ConnectionForm({ catalog, existing, onCancel, onSaved, notify, guard }:
 // ---------------------------------------------------------------------------
 
 const GROUP_META: Record<string, { title: string; hint: string }> = {
-  ai: { title: "Analysis Engine", hint: "Which engine analyses query results and drafts queries. The heuristic engine is deterministic and sends nothing off-box; the LLM providers send normalized fields only." },
+  ai: { title: "Analysis Engine", hint: "Which engine analyses query results and drafts queries. 'heuristic' is deterministic and sends nothing off-box. 'ollama' targets any local OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp) — set its base URL/model below; pointed at localhost, no data leaves the machine. 'anthropic'/'openai' send normalized fields only." },
+  automation: { title: "Automation", hint: "Optional hands-off workflow. All off by default — the tool's default is manual review, where you approve/reject and run each query. Enable these to have the pipeline generate, run, evaluate, and enumerate on its own, bounded by the caps below." },
   execution: { title: "Query Execution & Safety", hint: "Global guardrails applied to every query against every connector." },
   defaults: { title: "Investigation Defaults", hint: "Defaults applied to new investigations and pivots." },
+};
+
+// Friendlier labels than the raw setting keys, where it helps.
+const FIELD_LABELS: Record<string, string> = {
+  ollama_base_url: "Local model base URL (OpenAI-compatible /v1)",
+  ollama_model: "Local model name",
+  ollama_api_key: "Local model API key (optional)",
+  auto_generate: "Auto-generate queries for new events",
+  auto_execute: "Auto-run (execute) generated queries",
+  auto_evaluate: "Auto-evaluate results",
+  auto_enumerate_pivots: "Auto-enumerate — accept suggested pivots to widen the investigation",
+  auto_max_queries: "Max queries auto-run per pass",
+  auto_max_pivot_depth: "Max pivot generations to follow",
+  auto_run_on_new_event: "Run automatically whenever an event is added",
 };
 
 function AppSettingsSection({ group, notify, guard }: {
@@ -346,7 +362,7 @@ function AppSettingsSection({ group, notify, guard }: {
 
       {keys.map((k) => {
         const s = data.schema[k];
-        const label = k.replace(/_/g, " ");
+        const label = FIELD_LABELS[k] || k.replace(/_/g, " ");
         if (s.type === "secret") {
           const isSet = Boolean(data.values[k + "_set"]);
           return (

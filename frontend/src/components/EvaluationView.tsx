@@ -48,46 +48,28 @@ export function EvaluationView({ executionId, evaluation: ext, onLoaded, guard, 
   };
 
   const rel = evaluation.relevance;
+  const c = evaluation.verdict_counts;
+  const pivots = evaluation.suggested_pivots;
 
   return (
     <div className="eval" style={{ marginTop: 12, borderTop: "1px solid var(--border)", padding: "12px 0 0" }}>
-      <div className="flex" style={{ marginBottom: 8 }}>
-        <span className="badge ai">✦ AI Evaluation</span>
-        <span className={`badge ${rel}`}>{rel} relevance</span>
-        <span className="muted" style={{ fontSize: 11 }}>via {evaluation.evaluated_by}</span>
+      <div className="flex wrap" style={{ marginBottom: 6 }}>
+        <span className="badge ai">✦ Evaluation</span>
+        <span className={`badge ${rel}`}>{rel}</span>
+        {c && (
+          <span className="hint">
+            <b className="v-new">{c.relevant_new} new</b> · <b className="v-rel">{c.relevant} similar</b> · <b className="v-irr">{c.irrelevant} irrelevant</b>
+          </span>
+        )}
+        <span className="muted" style={{ fontSize: 10 }}>via {evaluation.evaluated_by}</span>
       </div>
 
-      <div className="eval-summary">{evaluation.summary}</div>
-      <div className="hint" style={{ marginTop: 4 }}>{evaluation.relevance_explanation}</div>
+      <div className="hint">
+        Open the results tab (bottom) to review each row's verdict and add the
+        relevant ones.
+      </div>
 
-      {evaluation.key_findings.length > 0 && (
-        <div className="eval-block">
-          <div className="h">Key findings</div>
-          {evaluation.key_findings.map((f, i) => (
-            <div className="finding" key={i}>
-              {f.kind === "pattern" || f.kind === "relationship"
-                ? <span className="badge low">{f.kind}</span>
-                : <EntityChip kind={mapKind(f.kind)} value={f.value} />}
-              <span className="detail">{f.detail}</span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {evaluation.recommended_evidence.length > 0 && (
-        <div className="eval-block">
-          <div className="h">
-            Recommended evidence
-            <span className="hint">— {evaluation.recommended_evidence.length} result(s) worth adding</span>
-          </div>
-          <div className="hint">
-            Marked <span className="badge ai">✦ recommended</span> in the results
-            tab (bottom panel). Select and add the ones you agree with.
-          </div>
-        </div>
-      )}
-
-      {evaluation.suggested_pivots.length > 0 && (
+      {pivots.length > 0 && (
         <div className="eval-block">
           <div className="h">Suggested next pivots</div>
           {evaluation.suggested_pivots.map((p) => (
@@ -122,8 +104,4 @@ export function EvaluationView({ executionId, evaluation: ext, onLoaded, guard, 
       )}
     </div>
   );
-}
-
-function mapKind(k: string): string {
-  return ["user", "host", "ip", "hash", "process", "domain"].includes(k) ? k : "process";
 }

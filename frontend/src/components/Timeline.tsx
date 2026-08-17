@@ -8,6 +8,7 @@ interface Props {
   selectedId: string | null;
   onSelect: (id: string) => void;
   onGenerate: (scope: "new" | "all") => void;
+  onAutoRun: () => void;
   busy: boolean;
   uncovered: number;
 }
@@ -63,7 +64,7 @@ const COLUMNS: Column<TimelineEvent>[] = [
   },
 ];
 
-export function Timeline({ events, selectedId, onSelect, onGenerate, busy, uncovered }: Props) {
+export function Timeline({ events, selectedId, onSelect, onGenerate, onAutoRun, busy, uncovered }: Props) {
   const [filter, setFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
 
@@ -103,6 +104,14 @@ export function Timeline({ events, selectedId, onSelect, onGenerate, busy, uncov
           title="Broader reassessment of the ENTIRE timeline, including relationships and prior results"
         >
           Generate — All Events
+        </button>
+        <button
+          className="good"
+          disabled={busy || events.length === 0}
+          onClick={onAutoRun}
+          title="Auto-investigate now: generate, run, and evaluate queries in one pass (enumerate pivots if enabled in Settings). Bounded by the caps in Settings › Automation."
+        >
+          {busy ? <span className="spin" /> : "⚡"} Auto-investigate
         </button>
       </div>
 

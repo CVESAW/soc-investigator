@@ -96,6 +96,8 @@ export interface Query {
   executions: ExecutionBrief[];
 }
 
+export type Verdict = "relevant" | "relevant_new" | "irrelevant";
+
 export interface QueryResult {
   id: string;
   execution_id: string;
@@ -104,6 +106,7 @@ export interface QueryResult {
   timestamp: string | null;
   summary: Record<string, any>;
   added_event_id: string | null;
+  verdict: Verdict | null;
   raw_content?: string;
 }
 
@@ -146,6 +149,7 @@ export interface Evaluation {
   relevance_explanation: string;
   key_findings: KeyFinding[];
   recommended_evidence: RecommendedEvidence[];
+  verdict_counts: { relevant: number; relevant_new: number; irrelevant: number; unrated: number };
   suggested_pivots: Pivot[];
 }
 
