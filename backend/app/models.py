@@ -238,6 +238,9 @@ class QueryResult(Base):
     summary: Mapped[dict] = mapped_column(JSON)                   # normalized preview fields
     raw_content: Mapped[str] = mapped_column(Text)                # original event, verbatim
     added_event_id: Mapped[str | None] = mapped_column(String(32))  # set when promoted
+    # Per-row evaluation verdict: relevant | relevant_new | irrelevant | None.
+    # Set automatically on evaluation; overridable by the analyst.
+    verdict: Mapped[str | None] = mapped_column(String(20))
 
     execution: Mapped[QueryExecution] = relationship(back_populates="results")
 

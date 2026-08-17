@@ -20,7 +20,7 @@ import logging
 
 from ...config import settings
 from ...schemas.ai import (DraftQueryOutput, EvaluationOutput,
-                           QueryGenerationOutput)
+                           QueryGenerationOutput, ResultReviewOutput)
 from ..templates import PARAM_NAMES, TEMPLATE_INDEX, catalog_lines
 from .heuristic import HeuristicProvider
 from .provider import AIProvider, EvaluationContext, EventForAI
@@ -179,6 +179,47 @@ class AnthropicProvider(AIProvider):
             if settings.ai_fallback_to_heuristic:
                 return self._fallback.evaluate_results(ctx)
             raise
+
+    def review_results(self, ctx) -> ResultReviewOutput:
+        if self._client is None:
+            return self._fallback.review_results(ctx)
+        try:
+            payload = {
+                "objective": ctx.query_objective, "reason": ctx.query_reason,
+                "intent": ctx.intent_key, "params": ctx.intent_params,
+                "results": [{"result_id": r.result_id, "fields": r.summary}
+                            for r in ctx.results]}
+            system = (
+                "You are a SOC analyst reviewing query results line by line. For "
+                "EVERY result_id provided, decide whether that row is relevant to "
+                "the investigation objective and give a brief reason. Judge each "
+                "row independently; return a verdict for every result_id, none "
+                "omitted. Only reference result_id values from the input.")
+            user = (f"Objective and rows:\n{json.dumps(payload, indent=2, default=str)}")
+            result = self._client.messages.parse(
+                model=settings.anthropic_model, max_tokens=8000,
+                system=system, messages=[{"role": "user", "content": user}],
+                output_format=ResultReviewOutput)
+            return self._merge_review(result.parsed_output, ctx)
+        except Exception as exc:                          # noqa: BLE001
+            log.warning("Anthropic review_results failed: %s", exc)
+            if settings.ai_fallback_to_heuristic:
+                return self._fallback.review_results(ctx)
+            raise
+
+    def _merge_review(self, output: ResultReviewOutput, ctx) -> ResultReviewOutput:
+        """Keep only valid ids; fill any row the model skipped from the
+        deterministic scorer so every line ends up judged."""
+        valid = {r.result_id for r in ctx.results}
+        seen = {v.result_id: v for v in output.verdicts if v.result_id in valid}
+        merged = list(seen.values())
+        missing = [r for r in ctx.results if r.result_id not in seen]
+        if missing:
+            from types import SimpleNamespace
+            fb = self._fallback.review_results(
+                SimpleNamespace(results=missing))
+            merged.extend(fb.verdicts)
+        return ResultReviewOutput(verdicts=merged)
 
     def draft_query(self, title, entities):
         if self._client is None:

@@ -16,6 +16,9 @@ def get_provider() -> AIProvider:
     if settings.ai_provider == "openai":
         from .openai_provider import OpenAIProvider
         return OpenAIProvider()
+    if settings.ai_provider == "ollama":
+        from .local_provider import LocalProvider
+        return LocalProvider()
     from .heuristic import HeuristicProvider
     return HeuristicProvider()
 

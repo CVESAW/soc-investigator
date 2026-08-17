@@ -133,6 +133,7 @@ def query_result(r: QueryResult, *, include_raw: bool = False) -> dict:
         "timestamp": _iso(r.timestamp),
         "summary": r.summary,
         "added_event_id": r.added_event_id,
+        "verdict": r.verdict,
     }
     if include_raw:
         data["raw_content"] = r.raw_content
@@ -140,6 +141,12 @@ def query_result(r: QueryResult, *, include_raw: bool = False) -> dict:
 
 
 def evaluation(ev: Evaluation) -> dict:
+    # Compact tally of per-row verdicts over the execution's results, so the
+    # (deliberately terse) evaluation summary can show the distribution.
+    counts = {"relevant": 0, "relevant_new": 0, "irrelevant": 0, "unrated": 0}
+    results = ev.execution.results if ev.execution else []
+    for r in results:
+        counts[r.verdict if r.verdict in counts else "unrated"] += 1
     return {
         "id": ev.id,
         "execution_id": ev.execution_id,
@@ -150,6 +157,7 @@ def evaluation(ev: Evaluation) -> dict:
         "relevance_explanation": ev.relevance_explanation,
         "key_findings": ev.key_findings,
         "recommended_evidence": ev.recommended_evidence,
+        "verdict_counts": counts,
         "suggested_pivots": [pivot(p) for p in
                              sorted(ev.pivots, key=lambda x: x.label)],
     }

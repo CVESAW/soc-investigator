@@ -11,9 +11,9 @@ from ..db import get_db
 from ..models import (Entity, Evaluation, InvestigationQuery, QueryExecution,
                      QueryResult, SuggestedPivot)
 from ..schemas.ai import EntityRef
-from ..schemas.api import (CreateManualQueryRequest, DraftQueryRequest,
-                          GenerateRequest)
-from ..services import engine, query_engine
+from ..schemas.api import (AutoRunRequest, CreateManualQueryRequest,
+                          DraftQueryRequest, GenerateRequest, SetVerdictRequest)
+from ..services import automation, engine, query_engine
 from ..services.ai import get_provider
 
 router = APIRouter(prefix="/api", tags=["queries"])
@@ -30,6 +30,18 @@ def generate(inv_id: str, body: GenerateRequest, db: Session = Depends(get_db)):
     return {"scope": body.scope,
             "created": [serializers.query(db, q) for q in created],
             "count": len(created)}
+
+
+@router.post("/investigations/{inv_id}/auto-run")
+def auto_run(inv_id: str, body: AutoRunRequest, db: Session = Depends(get_db)):
+    """Run the automation pipeline (generate/execute/evaluate/enumerate).
+    mode='full' does a full investigate now; mode='configured' does only what the
+    auto_* settings enable."""
+    try:
+        summary = automation.run(db, inv_id, mode=body.mode)
+    except engine.EngineError as exc:
+        raise HTTPException(400, str(exc))
+    return summary
 
 
 @router.get("/investigations/{inv_id}/queries")
@@ -176,6 +188,41 @@ def get_result(result_id: str, db: Session = Depends(get_db)):
     return serializers.query_result(r, include_raw=True)
 
 
+@router.patch("/results/{result_id}/verdict")
+def set_result_verdict(result_id: str, body: SetVerdictRequest,
+                       db: Session = Depends(get_db)):
+    """Analyst override of a per-row evaluation verdict."""
+    r = db.get(QueryResult, result_id)
+    if r is None:
+        raise HTTPException(404, "Result not found.")
+    r.verdict = body.verdict
+    db.commit()
+    return serializers.query_result(r)
+
+
+@router.post("/executions/{execution_id}/add-relevant", status_code=201)
+def add_relevant_to_timeline(execution_id: str, db: Session = Depends(get_db)):
+    """Promote every result of this execution whose verdict is relevant (or a
+    relevant new finding) and that is not already on the timeline."""
+    execution = db.get(QueryExecution, execution_id)
+    if execution is None:
+        raise HTTPException(404, "Execution not found.")
+    query = db.get(InvestigationQuery, execution.query_id)
+    rows = (db.query(QueryResult)
+            .filter(QueryResult.execution_id == execution_id,
+                    QueryResult.verdict.in_(("relevant", "relevant_new")),
+                    QueryResult.added_event_id.is_(None))
+            .order_by(QueryResult.seq).all())
+    added = 0
+    for r in rows:
+        try:
+            engine.add_result_to_timeline(db, query.investigation_id, r.id)
+            added += 1
+        except engine.EngineError:
+            continue
+    return {"added": added}
+
+
 # ---- evaluation (Part 4) ----
 
 @router.post("/executions/{execution_id}/evaluate")
@@ -185,6 +232,16 @@ def evaluate(execution_id: str, db: Session = Depends(get_db)):
     except engine.EngineError as exc:
         raise HTTPException(400, str(exc))
     return serializers.evaluation(evaluation)
+
+
+@router.post("/executions/{execution_id}/ai-review")
+def ai_review(execution_id: str, db: Session = Depends(get_db)):
+    """Full per-line AI review of every stored result (batched past the context
+    sample). Sets each row's verdict; returns the tally."""
+    try:
+        return query_engine.ai_review_all_results(db, execution_id)
+    except engine.EngineError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @router.get("/executions/{execution_id}/evaluation")

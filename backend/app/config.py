@@ -47,8 +47,25 @@ class Settings(BaseSettings):
     ai_max_results_in_context: int = 50     # sample size sent to the LLM
     ai_fallback_to_heuristic: bool = True   # if the LLM call fails, fall back
 
+    # --- local / self-hosted model (Ollama, LM Studio, vLLM, llama.cpp, ...) ---
+    # Any OpenAI-compatible /v1 chat-completions endpoint. Nothing leaves the
+    # machine when this points at localhost.
+    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_model: str = "llama3.1"
+    ollama_api_key: str = ""                 # usually unused; some servers require one
+    ollama_timeout_seconds: int = 180        # local inference can be slow
+
     # --- default investigation pivot window ---
     default_pivot_window_hours: int = 24
+
+    # --- automation (all OFF by default: manual review stays the default) ---
+    auto_generate: bool = False              # auto-generate queries for new events
+    auto_execute: bool = False               # auto-run generated queries
+    auto_evaluate: bool = False              # auto-evaluate executed results
+    auto_enumerate_pivots: bool = False      # auto-accept suggested pivots (breadth)
+    auto_max_queries: int = 25               # cap on queries auto-run per pass
+    auto_max_pivot_depth: int = 2            # how many pivot generations to follow
+    auto_run_on_new_event: bool = False      # run the pipeline when an event is added
 
 
 settings = Settings()

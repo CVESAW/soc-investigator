@@ -32,7 +32,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
-from ...schemas.ai import EntityRef, EvaluationOutput, QueryGenerationOutput
+from ...schemas.ai import (EntityRef, EvaluationOutput, QueryGenerationOutput,
+                           ResultReviewOutput)
 from ...schemas.canonical import CanonicalEvent
 
 
@@ -93,3 +94,10 @@ class AIProvider(ABC):
         """Draft a plaintext Lucene query string from an analyst's plain-English
         title, given the investigation's known entities. The analyst reviews and
         edits the draft; nothing is executed."""
+
+    @abstractmethod
+    def review_results(self, ctx: "EvaluationContext") -> ResultReviewOutput:
+        """Judge EACH result row in ctx.results for relevance to the objective
+        (one verdict per result_id). Used by the full 'AI-review every line'
+        pass, which batches so it can cover result sets larger than the summary
+        evaluation's context sample."""

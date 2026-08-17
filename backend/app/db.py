@@ -48,6 +48,7 @@ def _ensure_columns() -> None:
         return
     wanted = {
         "investigations": [("connection_id", "VARCHAR(32)")],
+        "query_results": [("verdict", "VARCHAR(20)")],
     }
     with engine.begin() as conn:
         for table, columns in wanted.items():

@@ -58,6 +58,20 @@ class DraftQueryOutput(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
 
 
+class ResultReview(BaseModel):
+    """Per-line relevance judgement for one result row. The new-vs-similar
+    split is applied by the engine from timeline novelty, not the model."""
+    model_config = ConfigDict(extra="forbid")
+    result_id: str
+    relevant: bool
+    reason: str = ""
+
+
+class ResultReviewOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verdicts: list[ResultReview] = Field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # Evaluation
 # ---------------------------------------------------------------------------

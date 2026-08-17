@@ -370,10 +370,86 @@ def evaluate_execution(db: Session, execution_id: str) -> Evaluation:
         provenance.record(db, query.investigation_id, "evaluation",
                           evaluation.id, "suggested", "pivot", pivot_row.id)
 
+    # Per-row verdicts over ALL stored results (not just the AI-context sample):
+    # the evaluator's recommendations decide the sampled rows; the rest are
+    # scored deterministically, so every line in the results table is classified.
+    _classify_all_results(db, execution, query.investigation_id,
+                          {r.result_id for r in output.recommended_evidence},
+                          timeline_refs)
+
     execution.query.status = "evaluated"
     _advance_coverage_evaluated(db, query)
     db.commit()
     return evaluation
+
+
+def _classify_all_results(db: Session, execution: QueryExecution, inv_id: str,
+                          recommended_ids: set[str], timeline_refs: set[str]
+                          ) -> None:
+    from .ai.heuristic import classify_result
+    all_results = (db.query(QueryResult)
+                   .filter(QueryResult.execution_id == execution.id).all())
+    for r in all_results:
+        on_tl = bool(r.added_event_id) or (r.source_ref and r.source_ref in timeline_refs)
+        r.verdict = classify_result(r.summary or {},
+                                    recommended=r.id in recommended_ids,
+                                    on_timeline=bool(on_tl))
+
+
+def ai_review_all_results(db: Session, execution_id: str) -> dict:
+    """Have the AI provider judge EVERY stored result row for relevance, in
+    batches, surpassing the summary-evaluation context sample. The engine then
+    assigns each row a verdict: irrelevant if the model deems it not relevant,
+    else 'relevant_new' (relevant and not on the timeline) or 'relevant'
+    (relevant but already represented -- a similar finding)."""
+    execution = db.get(QueryExecution, execution_id)
+    if execution is None:
+        raise EngineError(f"Execution {execution_id} not found.")
+    if execution.status != "complete":
+        raise EngineError("Only completed executions can be reviewed.")
+    query = db.get(InvestigationQuery, execution.query_id)
+
+    results = (db.query(QueryResult)
+               .filter(QueryResult.execution_id == execution.id)
+               .order_by(QueryResult.seq).all())
+    if not results:
+        return {"reviewed": 0, "relevant_new": 0, "relevant": 0,
+                "irrelevant": 0, "provider": get_provider().name}
+
+    timeline_refs = {
+        ref for (ref,) in db.query(TimelineEvent.original_event_reference)
+        .filter(TimelineEvent.investigation_id == query.investigation_id,
+                TimelineEvent.original_event_reference.isnot(None)).all()}
+
+    provider = get_provider()
+    batch = max(1, settings.ai_max_results_in_context)
+    counts = {"relevant_new": 0, "relevant": 0, "irrelevant": 0}
+
+    for start in range(0, len(results), batch):
+        chunk = results[start:start + batch]
+        ctx = EvaluationContext(
+            query_title=query.title, query_objective=query.objective,
+            query_reason=query.reason, intent_key=query.intent_key,
+            intent_params=query.intent_params,
+            total_hits=execution.total_hits or 0,
+            total_is_exact=execution.total_is_exact,
+            returned=execution.stored_results,
+            results=[ResultForAI(result_id=r.id, summary=r.summary,
+                                 raw_excerpt=r.raw_content[:2000]) for r in chunk],
+        )
+        review = provider.review_results(ctx)
+        relevant_ids = {v.result_id for v in review.verdicts if v.relevant}
+        for r in chunk:
+            on_tl = bool(r.added_event_id) or (r.source_ref and r.source_ref in timeline_refs)
+            if r.id not in relevant_ids:
+                r.verdict = "irrelevant"
+            else:
+                r.verdict = "relevant" if on_tl else "relevant_new"
+            counts[r.verdict] += 1
+        db.flush()
+
+    db.commit()
+    return {"reviewed": len(results), "provider": provider.name, **counts}
 
 
 def _persist_pivot(db: Session, evaluation: Evaluation, pv: PivotSuggestion

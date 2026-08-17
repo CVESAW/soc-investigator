@@ -25,7 +25,7 @@ from .secrets import decrypt_secret, encrypt_secret
 EDITABLE: dict[str, dict] = {
     # --- Analysis engine (AI) ---
     "ai_provider": {"type": "enum", "env": "ai_provider", "group": "ai",
-                    "choices": ["heuristic", "anthropic", "openai"]},
+                    "choices": ["heuristic", "anthropic", "openai", "ollama"]},
     "anthropic_model": {"type": "str", "env": "anthropic_model", "group": "ai"},
     "anthropic_api_key": {"type": "secret", "env": "anthropic_api_key", "group": "ai"},
     "openai_model": {"type": "str", "env": "openai_model", "group": "ai"},
@@ -33,6 +33,10 @@ EDITABLE: dict[str, dict] = {
     "openai_base_url": {"type": "str", "env": "openai_base_url", "group": "ai"},
     "openai_reasoning_effort": {"type": "enum", "env": "openai_reasoning_effort",
                                 "group": "ai", "choices": ["", "low", "medium", "high"]},
+    # local / self-hosted model (Ollama & any OpenAI-compatible endpoint)
+    "ollama_base_url": {"type": "str", "env": "ollama_base_url", "group": "ai"},
+    "ollama_model": {"type": "str", "env": "ollama_model", "group": "ai"},
+    "ollama_api_key": {"type": "secret", "env": "ollama_api_key", "group": "ai"},
     "ai_fallback_to_heuristic": {"type": "bool", "env": "ai_fallback_to_heuristic",
                                  "group": "ai"},
     "ai_max_results_in_context": {"type": "int", "env": "ai_max_results_in_context",
@@ -49,6 +53,18 @@ EDITABLE: dict[str, dict] = {
     # --- Investigation defaults ---
     "default_pivot_window_hours": {"type": "int", "env": "default_pivot_window_hours",
                                    "group": "defaults", "min": 1, "max": 720},
+    # --- Automation (off by default; manual review is the default workflow) ---
+    "auto_generate": {"type": "bool", "env": "auto_generate", "group": "automation"},
+    "auto_execute": {"type": "bool", "env": "auto_execute", "group": "automation"},
+    "auto_evaluate": {"type": "bool", "env": "auto_evaluate", "group": "automation"},
+    "auto_enumerate_pivots": {"type": "bool", "env": "auto_enumerate_pivots",
+                              "group": "automation"},
+    "auto_max_queries": {"type": "int", "env": "auto_max_queries",
+                         "group": "automation", "min": 1, "max": 200},
+    "auto_max_pivot_depth": {"type": "int", "env": "auto_max_pivot_depth",
+                             "group": "automation", "min": 0, "max": 5},
+    "auto_run_on_new_event": {"type": "bool", "env": "auto_run_on_new_event",
+                              "group": "automation"},
 }
 
 _SECRET_KEYS = {k for k, s in EDITABLE.items() if s["type"] == "secret"}

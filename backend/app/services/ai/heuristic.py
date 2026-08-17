@@ -19,7 +19,7 @@ from datetime import timedelta
 from ...config import settings
 from ...schemas.ai import (EntityRef, EvaluationOutput, GeneratedQueryPlan,
                           KeyFinding, PivotSuggestion, QueryGenerationOutput,
-                          RecommendedEvidence)
+                          RecommendedEvidence, ResultReview, ResultReviewOutput)
 from ...schemas.canonical import CanonicalEvent
 from ...schemas.intents import QueryIntent, TimeWindow
 from .. import templates
@@ -240,26 +240,7 @@ class HeuristicProvider(AIProvider):
         for r, e in zip(ctx.results, events):
             if r.result_id in ctx.on_timeline_result_ids:
                 continue          # already curated evidence -- nothing to add
-            score = 0.0
-            reasons = []
-            if e.get("outcome") == "failure":
-                score += 2
-                reasons.append("failed outcome")
-            if _is_external_ip(e.get("source_ip")) or _is_external_ip(e.get("destination_ip")):
-                score += 3
-                reasons.append("external IP address")
-            cmd = (e.get("process_command_line") or "").lower()
-            if any(tok in cmd for tok in ("-enc", "encodedcommand", "downloadstring",
-                                          "frombase64", "invoke-expression", "iex",
-                                          "-nop", "hidden")):
-                score += 3
-                reasons.append("suspicious command-line flags")
-            if e.get("file_hash_sha256"):
-                score += 1
-                reasons.append("carries a file hash")
-            if e.get("event_action") in ("logged-in", "process-created",
-                                         "network-connection", "dns-query"):
-                score += 0.5
+            score, reasons = _score_summary(e)
             if score >= 1:
                 scored.append((score, r.result_id, "; ".join(reasons) or
                                "relevant to the investigation objective"))
@@ -361,6 +342,19 @@ class HeuristicProvider(AIProvider):
         return pivots[:12]
 
     # ------------------------------------------------------------------
+    # per-line review (relevance judgement over every provided row)
+    # ------------------------------------------------------------------
+
+    def review_results(self, ctx) -> ResultReviewOutput:
+        verdicts = []
+        for r in ctx.results:
+            score, reasons = _score_summary(r.summary or {})
+            verdicts.append(ResultReview(
+                result_id=r.result_id, relevant=score >= 1,
+                reason="; ".join(reasons) or "no strong investigative signals"))
+        return ResultReviewOutput(verdicts=verdicts)
+
+    # ------------------------------------------------------------------
     # draft a Lucene query string from a plain-English title
     # ------------------------------------------------------------------
 
@@ -423,6 +417,47 @@ class HeuristicProvider(AIProvider):
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+def _score_summary(e: dict) -> tuple[float, list[str]]:
+    """Deterministic investigative-interest score for one result summary,
+    with human-readable reasons. Shared by recommendation and per-row
+    verdict classification."""
+    score = 0.0
+    reasons: list[str] = []
+    if e.get("outcome") == "failure":
+        score += 2
+        reasons.append("failed outcome")
+    if _is_external_ip(e.get("source_ip")) or _is_external_ip(e.get("destination_ip")):
+        score += 3
+        reasons.append("external IP address")
+    cmd = (e.get("process_command_line") or "").lower()
+    if any(tok in cmd for tok in ("-enc", "encodedcommand", "downloadstring",
+                                  "frombase64", "invoke-expression", "iex",
+                                  "-nop", "hidden")):
+        score += 3
+        reasons.append("suspicious command-line flags")
+    if e.get("file_hash_sha256"):
+        score += 1
+        reasons.append("carries a file hash")
+    if e.get("event_action") in ("logged-in", "process-created",
+                                 "network-connection", "dns-query"):
+        score += 0.5
+    return score, reasons
+
+
+def classify_result(summary: dict, *, recommended: bool, on_timeline: bool) -> str:
+    """Verdict for a single result row: one of
+    'relevant' | 'relevant_new' | 'irrelevant'.
+
+    A row the evaluator flagged as evidence ('recommended') is relevant; any
+    other row is scored deterministically. Either way, a relevant row that is
+    not already represented on the main timeline is a NEW finding.
+    """
+    relevant = recommended or _score_summary(summary or {})[0] >= 1
+    if not relevant:
+        return "irrelevant"
+    return "relevant" if on_timeline else "relevant_new"
+
 
 def _param_for_kind(kind: str, params: dict) -> str:
     return {"user": "user", "host": "host", "ip": "ip", "hash": "hash",

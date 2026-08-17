@@ -42,7 +42,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from ...config import settings
 from ...schemas.ai import (EntityRef, EvaluationOutput, GeneratedQueryPlan,
                            KeyFinding, PivotSuggestion, QueryGenerationOutput,
-                           RecommendedEvidence)
+                           RecommendedEvidence, ResultReview, ResultReviewOutput)
 from ...schemas.intents import QueryIntent, TimeWindow
 from ..templates import PARAM_NAMES, TEMPLATE_INDEX, catalog_lines
 from .heuristic import HeuristicProvider
@@ -126,6 +126,18 @@ class _WirePivot(BaseModel):
 class _WireDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str
+
+
+class _WireReviewItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    result_id: str
+    relevant: bool
+    reason: str
+
+
+class _WireReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verdicts: list[_WireReviewItem]
 
 
 class _WireEvaluation(BaseModel):
@@ -307,6 +319,47 @@ class OpenAIProvider(AIProvider):
             if settings.ai_fallback_to_heuristic:
                 return self._fallback.evaluate_results(ctx)
             raise
+
+    def review_results(self, ctx) -> ResultReviewOutput:
+        if self._client is None:
+            return self._fallback.review_results(ctx)
+        try:
+            payload = {
+                "objective": ctx.query_objective, "reason": ctx.query_reason,
+                "intent": ctx.intent_key, "params": ctx.intent_params,
+                "results": [{"result_id": r.result_id, "fields": r.summary}
+                            for r in ctx.results]}
+            instructions = (
+                "You are a SOC analyst reviewing query results line by line. For "
+                "EVERY result_id provided, decide whether that row is relevant to "
+                "the investigation objective, with a brief reason. Judge each row "
+                "independently and return a verdict for every result_id, none "
+                "omitted. Only reference result_id values from the input.")
+            user = f"Objective and rows:\n{json.dumps(payload, indent=2, default=str)}"
+            parsed = self._parse(instructions=instructions, user=user,
+                                 schema=_WireReview)
+            return self._to_review(parsed, ctx)
+        except Exception as exc:                          # noqa: BLE001
+            log.warning("OpenAI review_results failed: %s", exc)
+            if settings.ai_fallback_to_heuristic:
+                return self._fallback.review_results(ctx)
+            raise
+
+    def _to_review(self, parsed: _WireReview, ctx) -> ResultReviewOutput:
+        valid = {r.result_id for r in ctx.results}
+        seen: dict = {}
+        for v in parsed.verdicts:
+            if v.result_id in valid and v.result_id not in seen:
+                seen[v.result_id] = ResultReview(
+                    result_id=v.result_id, relevant=bool(v.relevant),
+                    reason=v.reason or "")
+        merged = list(seen.values())
+        missing = [r for r in ctx.results if r.result_id not in seen]
+        if missing:
+            from types import SimpleNamespace
+            merged.extend(self._fallback.review_results(
+                SimpleNamespace(results=missing)).verdicts)
+        return ResultReviewOutput(verdicts=merged)
 
     def draft_query(self, title, entities):
         if self._client is None:

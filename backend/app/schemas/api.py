@@ -24,6 +24,10 @@ class GenerateRequest(BaseModel):
     scope: str = Field(pattern="^(new|all)$")
 
 
+class AutoRunRequest(BaseModel):
+    mode: str = Field(default="full", pattern="^(full|configured)$")
+
+
 class DraftQueryRequest(BaseModel):
     title: str = Field(min_length=1, max_length=300)
 
@@ -46,6 +50,11 @@ class TagRequest(BaseModel):
 
 class AddResultsRequest(BaseModel):
     result_ids: list[str] = Field(min_length=1)
+
+
+class SetVerdictRequest(BaseModel):
+    verdict: str | None = Field(
+        default=None, pattern="^(relevant|relevant_new|irrelevant)$")
 
 
 # ---- responses (serialized from ORM in routers) ----
