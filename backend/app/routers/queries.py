@@ -11,9 +11,10 @@ from ..db import get_db
 from ..models import (Entity, Evaluation, InvestigationQuery, QueryExecution,
                      QueryResult, SuggestedPivot)
 from ..schemas.ai import EntityRef
-from ..schemas.api import (AutoRunRequest, CreateManualQueryRequest,
-                          DraftQueryRequest, GenerateRequest, SetVerdictRequest)
-from ..services import automation, engine, query_engine
+from ..schemas.api import (AutoRunRequest, BulkQueryRequest,
+                          CreateManualQueryRequest, DraftQueryRequest,
+                          GenerateRequest, SetVerdictRequest)
+from ..services import automation, engine, query_engine, queue
 from ..services.ai import get_provider
 
 router = APIRouter(prefix="/api", tags=["queries"])
@@ -47,6 +48,10 @@ def auto_run(inv_id: str, body: AutoRunRequest, db: Session = Depends(get_db)):
 @router.get("/investigations/{inv_id}/queries")
 def list_queries(inv_id: str, status: str | None = None,
                  db: Session = Depends(get_db)):
+    # Priority depends on question and scope status, which the analyst changes
+    # between requests: refresh it for the unexecuted queue.
+    queue.prioritize(db, inv_id)
+    db.commit()
     q = db.query(InvestigationQuery).filter(
         InvestigationQuery.investigation_id == inv_id)
     if status:
@@ -110,6 +115,27 @@ def restore_query(query_id: str, db: Session = Depends(get_db)):
     except engine.EngineError as exc:
         raise HTTPException(400, str(exc))
     return serializers.query(db, q)
+
+
+@router.post("/queries/bulk")
+def bulk_queries(body: BulkQueryRequest, db: Session = Depends(get_db)):
+    """Run, reject or restore several queries. Execution is sequential."""
+    ops = {"execute": query_engine.execute_query,
+           "reject": query_engine.reject_query,
+           "restore": query_engine.restore_query}
+    results = []
+    for qid in body.query_ids:
+        try:
+            out = ops[body.action](db, qid)
+            q = db.get(InvestigationQuery, qid)
+            item = {"id": qid, "ok": True, "status": q.status if q else None}
+            if body.action == "execute" and out.status == "failed":
+                item.update(ok=False, error=out.error)
+            results.append(item)
+        except engine.EngineError as exc:
+            db.rollback()
+            results.append({"id": qid, "ok": False, "error": str(exc)})
+    return {"results": results}
 
 
 # ---- execution (Part 3) ----
@@ -178,6 +204,38 @@ def get_results(execution_id: str,
         "results": [serializers.query_result(r, include_raw=include_raw)
                     for r in rows],
     }
+
+
+_FACET_KEYS = ("host", "user", "process", "parent_process", "event_action",
+               "destination_ip", "source_ip", "dns_question", "registry_path",
+               "target_process")
+
+
+@router.get("/executions/{execution_id}/facets")
+def get_facets(execution_id: str, db: Session = Depends(get_db)):
+    """Top values per field, and values seen once (rare) in stored rows. When
+    the backend aggregated over ALL hits at execution time those counts are
+    used for the top values, so truncation does not distort the picture."""
+    from collections import Counter
+    execution = db.get(QueryExecution, execution_id)
+    if execution is None:
+        raise HTTPException(404, "Execution not found.")
+    counters = {k: Counter() for k in _FACET_KEYS}
+    for (summary,) in db.query(QueryResult.summary).filter(
+            QueryResult.execution_id == execution_id):
+        for k in _FACET_KEYS:
+            v = (summary or {}).get(k)
+            if v not in (None, ""):
+                counters[k][str(v)] += 1
+    stored = {k: [{"value": v, "count": n} for v, n in c.most_common(10)]
+              for k, c in counters.items() if c}
+    rare = {k: [{"value": v, "count": 1} for v, n in c.items() if n == 1][:25]
+            for k, c in counters.items()
+            if len(c) > 1 and any(n == 1 for n in c.values())}
+    backend = {k: v for k, v in (execution.facets or {}).items() if v}
+    fields = {**stored, **backend} if backend else stored
+    return {"source": "backend" if backend else "stored",
+            "fields": fields, "rare": rare}
 
 
 @router.get("/results/{result_id}")

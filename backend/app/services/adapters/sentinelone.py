@@ -81,7 +81,7 @@ class SentinelOneAdapter(QueryAdapter):
                              ssl_ctx=self._ssl,
                              timeout=settings.query_timeout_seconds + 20)
 
-    def execute(self, translated, *, max_results):
+    def execute(self, translated, *, max_results, anchor=None):
         started = time.time()
         b = translated.body
         init = {"query": b["query"], "fromDate": b["fromDate"], "toDate": b["toDate"],

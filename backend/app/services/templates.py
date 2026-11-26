@@ -67,6 +67,23 @@ def _is_network(e: CanonicalEvent) -> bool:
     return e.event_type == "network" or bool(e.destination_ip)
 
 
+# Well-known Windows logon sessions (SYSTEM, LOCAL/NETWORK SERVICE, none):
+# every service process shares them, so they link nothing.
+_SYSTEM_LOGON_IDS = {"0x0", "0x3e7", "0x3e4", "0x3e5", "0"}
+
+
+def _session_key(e: CanonicalEvent) -> bool:
+    return bool(e.host and e.logon_id and e.logon_id.lower() not in _SYSTEM_LOGON_IDS)
+
+
+def _attack_relevant(e: CanonicalEvent) -> bool:
+    """Events worth asking host-level persistence questions about: execution,
+    logons, and the persistence artefacts themselves (not every image load)."""
+    return bool(e.host) and (
+        _is_process(e) or _is_auth(e) or bool(e.service_name or e.task_name
+                                               or e.registry_path))
+
+
 # Account names referenced inside command lines (runas /user:, net user,
 # --username, schtasks /ru, ...). An account named in tooling arguments is
 # implicated even if it never authenticated in collected evidence.
@@ -461,6 +478,85 @@ TEMPLATES: list[IntentTemplate] = [
         entity_kinds=("user",),
     ),
 
+    # ---------------- session linkage ----------------
+    IntentTemplate(
+        key="auth.session_by_logon_id",
+        title="Everything in logon session {logon_id} on {host}",
+        objective="Find every event on {host} carrying logon session "
+                  "{logon_id}: the logon itself and each process started "
+                  "inside that session.",
+        reason="A logon session ID joins a logon (who, how, from where) to the "
+               "exact processes run within it. For an interactive or remote "
+               "session this is the attacker's hands-on-keyboard activity, "
+               "with no unrelated noise from the rest of the host.",
+        applies=_session_key,
+        params=lambda e: {"host": e.host, "logon_id": e.logon_id.lower()}
+        if _session_key(e) else None,
+        window=timedelta(hours=12),
+        entity_kinds=("host",),
+        limit=500,
+    ),
+
+    # ---------------- persistence (host scoped) ----------------
+    IntentTemplate(
+        key="persistence.services_on_host",
+        title="Services installed or modified on {host}",
+        objective="Find service installations and service ImagePath changes "
+                  "on {host}.",
+        reason="Installing a service is the most common way to survive a "
+               "reboot with SYSTEM privileges. New services near suspicious "
+               "activity are persistence until proven otherwise.",
+        applies=_attack_relevant,
+        params=lambda e: {"host": e.host} if e.host else None,
+        entity_kinds=("host",),
+    ),
+    IntentTemplate(
+        key="persistence.scheduled_tasks_on_host",
+        title="Scheduled tasks created on {host}",
+        objective="Find scheduled task creation or modification on {host}, "
+                  "including schtasks.exe executions.",
+        reason="Scheduled tasks give an attacker timed re-execution. A task "
+               "created during the incident window is a persistence artefact "
+               "to remove during containment.",
+        applies=_attack_relevant,
+        params=lambda e: {"host": e.host} if e.host else None,
+        entity_kinds=("host",),
+    ),
+    IntentTemplate(
+        key="persistence.autorun_registry_on_host",
+        title="Autorun registry and startup-folder changes on {host}",
+        objective="Find writes to Run/RunOnce keys, Winlogon, Image File "
+                  "Execution Options and startup folders on {host}.",
+        reason="Autorun locations execute code at logon or boot. Writes to them "
+               "by unusual processes are classic persistence (T1547).",
+        applies=_attack_relevant,
+        params=lambda e: {"host": e.host} if e.host else None,
+        entity_kinds=("host",),
+    ),
+    IntentTemplate(
+        key="persistence.wmi_on_host",
+        title="WMI event subscriptions on {host}",
+        objective="Find WMI filter/consumer/binding registrations and WMI "
+                  "subscription activity on {host}.",
+        reason="Permanent WMI event subscriptions are a stealthy persistence "
+               "mechanism (T1546.003) that survives reboots without files in "
+               "autorun locations.",
+        applies=_attack_relevant,
+        params=lambda e: {"host": e.host} if e.host else None,
+        entity_kinds=("host",),
+    ),
+    IntentTemplate(
+        key="persistence.accounts_created_on_host",
+        title="Accounts created or added to groups on {host}",
+        objective="Find account creation, re-enabling, password resets and "
+                  "group membership changes recorded on {host}.",
+        reason="Creating or elevating an account gives the attacker a way back "
+               "in that survives a password reset of the original victim.",
+        applies=_attack_relevant,
+        params=lambda e: {"host": e.host} if e.host else None,
+        entity_kinds=("host",),
+    ),
+
     # ---------------- network ----------------
     IntentTemplate(
         key="network.events_involving_ip",
@@ -532,6 +628,7 @@ TEMPLATE_INDEX: dict[str, IntentTemplate] = {t.key: t for t in TEMPLATES}
 
 _PROBE_EVENT = CanonicalEvent(
     timestamp=datetime(2020, 5, 2, 3, 0, 0, tzinfo=timezone.utc),
+    logon_id="0x3731f3",
     host="probe-host.example.local",
     user="probeuser",
     event_type="process",
@@ -606,3 +703,50 @@ def render_texts(template: IntentTemplate, params: dict) -> tuple[str, str, str]
     safe.setdefault("hash_short", str(safe.get("hash", ""))[:12] + "…")
     return (_fmt(template.title, safe), _fmt(template.objective, safe),
             _fmt(template.reason, safe))
+
+
+# ---------------------------------------------------------------------------
+# parameter validation -- placeholders must never reach the SIEM
+# ---------------------------------------------------------------------------
+
+_PLACEHOLDER_TOKENS = ("unknown", "n/a", "placeholder", "from_current", "example",
+                       "tbd", "todo", "<", ">", "...", "\u2026", "?")
+_PLACEHOLDER_EXACT = {"", "none", "null", "nil", "na", "-", "any", "*",
+                      "user", "host", "ip", "hash", "process", "domain"}
+_HEX = re.compile(r"^[0-9a-f]+$")
+
+
+def invalid_param(name: str, value) -> str | None:
+    """Why this parameter value is unusable, or None when it is fine. Rejects
+    placeholders an LLM emits when it does not know the value (e.g.
+    'unknown_from_current_results') and values of the wrong shape."""
+    if value is None:
+        return "missing"
+    if isinstance(value, (bool, int, float)):
+        return None
+    v = str(value).strip()
+    low = v.lower()
+    if low in _PLACEHOLDER_EXACT:
+        return f"placeholder value {v!r}"
+    if name in ("entity_id", "parent_entity_id"):
+        if v.startswith("{") and v.endswith("}") and "unknown" not in low:
+            return None
+        return f"not a process GUID: {v!r}"
+    if name not in ("pattern", "query") and any(t in low for t in _PLACEHOLDER_TOKENS):
+        return f"placeholder value {v!r}"
+    if name == "ip":
+        import ipaddress
+        try:
+            ipaddress.ip_address(v)
+        except ValueError:
+            return f"not an IP address: {v!r}"
+    if name == "hash" and not (_HEX.match(low) and len(low) in (32, 40, 64)):
+        return f"not an MD5/SHA1/SHA256 hash: {v!r}"
+    if name == "logon_id" and not (low.startswith("0x") and _HEX.match(low[2:])):
+        return f"not a logon ID: {v!r}"
+    return None
+
+
+def invalid_params(params: dict) -> list[str]:
+    return [f"{k}: {why}" for k, v in (params or {}).items()
+            if k != "hash_short" and (why := invalid_param(k, v))]

@@ -122,10 +122,14 @@ def test_new_events_does_not_regenerate_covered(db):
 def test_all_events_reassesses_even_when_covered(db):
     inv = engine.create_investigation(db, "Case")
     engine.add_pasted_event(db, inv.id, SUSPICIOUS_LOGIN_ECS)
-    query_engine.generate_queries(db, inv.id, "new")
+    first = query_engine.generate_queries(db, inv.id, "new")
     reassess = query_engine.generate_queries(db, inv.id, "all")
-    # 'all' reconsiders the whole timeline; it produces queries again
-    assert reassess
+    # 'all' reconsiders the whole timeline, but a question already queued is
+    # folded into the existing query instead of being created a second time.
+    assert reassess == []
+    for q in first:
+        db.refresh(q)
+    assert all(q.duplicate_count == 1 for q in first)
 
 
 def test_new_events_targets_only_uncovered_after_second_paste(db):

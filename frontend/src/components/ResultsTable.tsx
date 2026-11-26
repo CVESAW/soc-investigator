@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
-import type { Evaluation, QueryResult, ResultsPage, Verdict } from "../api/types";
-import { Spinner, categoryBadge, fmtTime, outcomeBadge } from "./ui";
+import type {
+  Evaluation, ExecutionBrief, Facets, QueryResult, ResultsPage, Verdict,
+} from "../api/types";
+import { CompletenessBadge, Spinner, categoryBadge, fmtTime, outcomeBadge } from "./ui";
 import { Column, DataTable } from "./DataTable";
 
 // Dock tab content: Timeline-Explorer-style table over one execution's results.
@@ -40,6 +42,9 @@ export function ResultsTable(props: Props) {
   const [reviewing, setReviewing] = useState(false);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [detail, setDetail] = useState<QueryResult | null>(null);
+  const [exec, setExec] = useState<ExecutionBrief | null>(null);
+  const [facets, setFacets] = useState<Facets | null>(null);
+  const [showFacets, setShowFacets] = useState(true);
   // Optimistic verdict overrides until the next reload reflects the server.
   const [overrides, setOverrides] = useState<Map<string, Verdict | null>>(new Map());
 
@@ -59,6 +64,10 @@ export function ResultsTable(props: Props) {
     setPicked(new Set());
     setDetail(null);
     api.getEvaluation(executionId).then(setEvaluation).catch(() => setEvaluation(null));
+    setExec(null);
+    setFacets(null);
+    api.getExecution(executionId).then(setExec).catch(() => {});
+    api.getFacets(executionId).then(setFacets).catch(() => {});
     // eslint-disable-next-line
   }, [executionId]);
 
@@ -202,11 +211,25 @@ export function ResultsTable(props: Props) {
 
   const totalPages = Math.max(1, Math.ceil(data.filtered_total / PAGE));
   const counts = evaluation?.verdict_counts;
+  // Partial / failed searches must never read as "no results".
+  const incomplete = exec?.completeness === "partial" || exec?.completeness === "failed";
+  const emptyText = filter
+    ? "No results match the filter."
+    : incomplete
+      ? `⚠ No stored rows — the search was ${exec!.completeness}, so this is NOT a negative. ${exec!.completeness_note}`
+      : exec?.completeness === "empty"
+        ? "0 hits — complete search. This is a real negative."
+        : "No results.";
 
   return (
     <div className="dock-split">
+      {facets && showFacets && (
+        <FacetsPane facets={facets} exec={exec} active={filter}
+          onPick={(v) => doFilter(filter === v ? "" : v)} />
+      )}
       <div className="results-pane">
         <div className="results-toolbar">
+          {exec && <span title={exec.completeness_note}><CompletenessBadge exec={exec} /></span>}
           <span className="count">
             {data.filtered_total.toLocaleString()} stored
             {data.backend_total_hits != null && data.backend_total_hits > data.stored_total &&
@@ -219,6 +242,12 @@ export function ResultsTable(props: Props) {
               <span className="v-rel"> {counts.relevant} similar</span> ·
               <span className="v-irr"> {counts.irrelevant} irrelevant</span>
             </span>
+          )}
+          {facets && (
+            <button className={`sm ${showFacets ? "" : "ghost"}`} onClick={() => setShowFacets(!showFacets)}
+              title="Show / hide value counts per field">
+              Σ Facets
+            </button>
           )}
           {results.length > 0 && (
             <button className="sm" disabled={reviewing} onClick={aiReview}
@@ -263,10 +292,70 @@ export function ResultsTable(props: Props) {
             return `${r.added_event_id ? "added" : ""} ${picked.has(r.id) ? "picked" : ""} ${v ? "verdict-" + v : ""}`;
           }}
           defaultSort={{ key: "timestamp", dir: "asc" }}
-          empty={`No results${filter ? " match the filter" : ""}.`}
+          empty={emptyText}
         />
       </div>
       {detail && <ResultDetail result={detail} verdict={verdictOf(detail)} onClose={() => setDetail(null)} />}
+    </div>
+  );
+}
+
+// Left-hand "stack counting" strip: top values per field and the values seen
+// only once. Clicking a value filters the results table to it.
+interface FacetRow { field: string; value: string; count: number }
+
+function FacetsPane({ facets, exec, active, onPick }: {
+  facets: Facets; exec: ExecutionBrief | null; active: string; onPick: (value: string) => void;
+}) {
+  const [mode, setMode] = useState<"top" | "rare">("top");
+  const [field, setField] = useState("");
+  const src = mode === "top" ? facets.fields : facets.rare;
+  const fields = Object.keys(facets.fields).filter((f) => (facets.fields[f] || []).length > 0);
+  const rows: FacetRow[] = useMemo(() => Object.entries(src)
+    .filter(([f]) => !field || f === field)
+    .flatMap(([f, vals]) => (vals || []).map((v) => ({ field: f, value: v.value, count: v.count }))),
+  [src, field]);
+  const activeRow = active ? rows.find((r) => r.value === active) : undefined;
+  const rareTotal = Object.values(facets.rare).reduce((n, v) => n + (v || []).length, 0);
+
+  const columns: Column<FacetRow>[] = [
+    { key: "field", label: "Field", width: 90, mono: true },
+    { key: "value", label: "Value", width: 150, mono: true },
+    { key: "count", label: "#", width: 52, sortValue: (r) => r.count, render: (r) => r.count.toLocaleString() },
+  ];
+
+  const scope = facets.source === "backend"
+    ? `Counted by the SIEM over all ${exec?.total_hits != null ? exec.total_hits.toLocaleString() + " " : ""}hits`
+    : "Counted over stored rows only — not every hit";
+
+  return (
+    <div className="facets-pane">
+      <div className="facets-head">
+        <div className="seg">
+          <span className={mode === "top" ? "on" : ""} onClick={() => setMode("top")}>Top</span>
+          <span className={mode === "rare" ? "on" : ""} onClick={() => setMode("rare")}
+            title="Values seen exactly once in the stored rows — often the interesting ones">
+            Rare ({rareTotal})
+          </span>
+        </div>
+        <select value={field} onChange={(e) => setField(e.target.value)} style={{ flex: 1 }}>
+          <option value="">all fields</option>
+          {fields.map((f) => <option key={f} value={f}>{f}</option>)}
+        </select>
+      </div>
+      <div className={`facets-scope hint ${facets.source === "backend" ? "" : "warn-text"}`} title={scope}>
+        {facets.source === "backend" ? "Σ all hits (SIEM)" : "Σ stored rows only"}
+      </div>
+      <DataTable
+        columns={columns}
+        rows={rows}
+        rowKey={(r) => `${r.field}|${r.value}`}
+        selectedKey={activeRow ? `${activeRow.field}|${activeRow.value}` : null}
+        onRowClick={(r) => onPick(r.value)}
+        defaultSort={mode === "top" ? { key: "count", dir: "desc" } : undefined}
+        empty={mode === "rare" ? "No values seen only once." : "No facet values."}
+        rowHeight={24}
+      />
     </div>
   );
 }

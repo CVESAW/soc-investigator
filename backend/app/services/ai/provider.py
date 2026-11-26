@@ -29,8 +29,10 @@ separate methods with separate contracts.
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from ...schemas.ai import (EntityRef, EvaluationOutput, QueryGenerationOutput,
                            ResultReviewOutput)
@@ -68,10 +70,38 @@ class EvaluationContext:
     # timeline (promoted earlier, or same source document as a timeline event).
     # Providers use this to say whether the result set contains NEW findings.
     on_timeline_result_ids: set[str] = field(default_factory=set)
+    # The case brief (title, hypothesis, questions, scope, what was already
+    # run or dismissed). Every LLM call sees it so it stops re-proposing.
+    case_brief: str = ""
+    # Time of the event that motivated the query: pivots are windowed around
+    # it, never around "now".
+    anchor: datetime | None = None
+    # complete | truncated | partial | failed | empty, with the analyst-facing
+    # explanation. A truncated or partial set is not evidence of absence.
+    completeness: str = "complete"
+    completeness_note: str = ""
 
 
 class AIProvider(ABC):
     name: str
+
+    # Per-thread record of the last call that was answered by the rule-based
+    # fallback instead of the configured LLM. The engine reads it after each
+    # call so a fallback is labelled as such, never shown as the LLM's answer.
+    _tls = threading.local()
+
+    def _fell_back(self, reason: str):
+        """Record that the heuristic answered, and return it to call."""
+        type(self)._tls.fallback = (reason or "LLM call failed")[:500]
+        return self._fallback            # type: ignore[attr-defined]
+
+    def clear_fallback(self) -> None:
+        type(self)._tls.fallback = None
+
+    def take_fallback(self) -> str | None:
+        reason = getattr(type(self)._tls, "fallback", None)
+        type(self)._tls.fallback = None
+        return reason
 
     def describe(self) -> dict:
         """Reported by /api/system/health. LLM providers override it to say
@@ -81,8 +111,8 @@ class AIProvider(ABC):
         return {"provider": self.name, "model": None, "live": True}
 
     @abstractmethod
-    def generate_queries(self, events: list[EventForAI], *,
-                         scope: str) -> QueryGenerationOutput:
+    def generate_queries(self, events: list[EventForAI], *, scope: str,
+                         case_brief: str = "") -> QueryGenerationOutput:
         """scope is 'new' or 'all'. Returns validated query plans."""
 
     @abstractmethod

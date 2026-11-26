@@ -228,6 +228,21 @@ do not invent entity values.
 - Return a single line of valid Lucene query string syntax, nothing else."""
 
 
+_NO_CLIENT = "LLM client not configured (missing API key or SDK)"
+_EMPTY = "model returned no usable output"
+
+
+def _why(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _brief_block(brief: str) -> str:
+    if not brief:
+        return ""
+    return (f"Case brief (what the analyst already knows, ran and dismissed):\n"
+            f"{brief}\n\n")
+
+
 def _catalog_text() -> str:
     return "\n".join(catalog_lines())
 
@@ -259,36 +274,39 @@ class OpenAIProvider(AIProvider):
 
     # ------------------------------------------------------------------
 
-    def generate_queries(self, events: list[EventForAI], *,
-                         scope: str) -> QueryGenerationOutput:
+    def generate_queries(self, events: list[EventForAI], *, scope: str,
+                         case_brief: str = "") -> QueryGenerationOutput:
         if self._client is None:
-            return self._fallback.generate_queries(events, scope=scope)
+            return self._fell_back(_NO_CLIENT).generate_queries(events, scope=scope)
         try:
             payload = self._events_payload(events, scope)
             user = (
                 f"Scope: {scope} ('new' = only propose angles not yet covered; "
                 f"'all' = reassess the whole timeline).\n\n"
-                f"Timeline events (JSON):\n{json.dumps(payload, indent=2)}\n\n"
-                f"Propose investigation queries.")
+                + _brief_block(case_brief)
+                + f"Timeline events (JSON):\n{json.dumps(payload, indent=2)}\n\n"
+                f"Propose investigation queries. Do not propose anything the "
+                f"case brief lists as already run, queued or dismissed.")
             parsed = self._parse(
                 instructions=_SYSTEM_GENERATE.format(catalog=_catalog_text()),
                 user=user,
                 schema=_WireQueryGeneration,
             )
-            plans = self._to_query_plans(parsed, self._anchor_from_events(events))
+            plans = self._to_query_plans(parsed, self._anchor_from_events(events),
+                                         {e.id: e.event.timestamp for e in events})
             if not plans:
                 log.info("OpenAI returned no usable queries; using heuristic")
-                return self._fallback.generate_queries(events, scope=scope)
+                return self._fell_back(_EMPTY).generate_queries(events, scope=scope)
             return QueryGenerationOutput(queries=plans)
         except Exception as exc:                          # noqa: BLE001
             log.warning("OpenAI generate_queries failed: %s", exc)
             if settings.ai_fallback_to_heuristic:
-                return self._fallback.generate_queries(events, scope=scope)
+                return self._fell_back(_why(exc)).generate_queries(events, scope=scope)
             raise
 
     def evaluate_results(self, ctx: EvaluationContext) -> EvaluationOutput:
         if self._client is None:
-            return self._fallback.evaluate_results(ctx)
+            return self._fell_back(_NO_CLIENT).evaluate_results(ctx)
         try:
             payload = {
                 "query": {"title": ctx.query_title,
@@ -299,12 +317,15 @@ class OpenAIProvider(AIProvider):
                 "total_hits": ctx.total_hits,
                 "total_is_exact": ctx.total_is_exact,
                 "returned": ctx.returned,
+                "completeness": ctx.completeness,
+                "completeness_note": ctx.completeness_note,
+                "anchor_time": ctx.anchor.isoformat() if ctx.anchor else None,
                 "results": [{"result_id": r.result_id, "fields": r.summary,
                              "already_on_timeline":
                                  r.result_id in ctx.on_timeline_result_ids}
                             for r in ctx.results[:settings.ai_max_results_in_context]],
             }
-            user = (f"Evaluate these query results:\n"
+            user = (_brief_block(ctx.case_brief) + f"Evaluate these query results:\n"
                     f"{json.dumps(payload, indent=2, default=str)}\n\n"
                     f"Only reference result_id values that appear above in "
                     f"recommended_evidence.")
@@ -317,12 +338,12 @@ class OpenAIProvider(AIProvider):
         except Exception as exc:                          # noqa: BLE001
             log.warning("OpenAI evaluate_results failed: %s", exc)
             if settings.ai_fallback_to_heuristic:
-                return self._fallback.evaluate_results(ctx)
+                return self._fell_back(_why(exc)).evaluate_results(ctx)
             raise
 
     def review_results(self, ctx) -> ResultReviewOutput:
         if self._client is None:
-            return self._fallback.review_results(ctx)
+            return self._fell_back(_NO_CLIENT).review_results(ctx)
         try:
             payload = {
                 "objective": ctx.query_objective, "reason": ctx.query_reason,
@@ -342,7 +363,7 @@ class OpenAIProvider(AIProvider):
         except Exception as exc:                          # noqa: BLE001
             log.warning("OpenAI review_results failed: %s", exc)
             if settings.ai_fallback_to_heuristic:
-                return self._fallback.review_results(ctx)
+                return self._fell_back(_why(exc)).review_results(ctx)
             raise
 
     def _to_review(self, parsed: _WireReview, ctx) -> ResultReviewOutput:
@@ -363,7 +384,7 @@ class OpenAIProvider(AIProvider):
 
     def draft_query(self, title, entities):
         if self._client is None:
-            return self._fallback.draft_query(title, entities)
+            return self._fell_back(_NO_CLIENT).draft_query(title, entities)
         try:
             ents = [{"kind": e.kind, "value": e.value} for e in entities[:50]]
             user = (f"Title: {title}\n\nKnown investigation entities:\n"
@@ -377,7 +398,7 @@ class OpenAIProvider(AIProvider):
         except Exception as exc:                          # noqa: BLE001
             log.warning("OpenAI draft_query failed: %s", exc)
             if settings.ai_fallback_to_heuristic:
-                return self._fallback.draft_query(title, entities)
+                return self._fell_back(_why(exc)).draft_query(title, entities)
             raise
 
     # ------------------------------------------------------------------
@@ -423,7 +444,12 @@ class OpenAIProvider(AIProvider):
                   if p.name and p.name.strip() in allowed and p.value != ""}
         if allowed and not params:
             return None
-        window = _parse_window(wire.time_range) or default_window
+        window = _parse_window(wire.time_range)
+        # A window that does not contain the activity being pivoted from is a
+        # model error (e.g. anchored on today's date): use the event's window.
+        anchor = default_window.gte + (default_window.lte - default_window.gte) / 2
+        if window is None or not (window.gte <= anchor <= window.lte):
+            window = default_window
         limit = wire.limit if 1 <= wire.limit <= settings.max_results_per_execution \
             else 100
         try:
@@ -433,12 +459,15 @@ class OpenAIProvider(AIProvider):
             log.info("Dropped intent %s: %s", wire.intent_key, exc)
             return None
 
-    def _to_query_plans(self, parsed: _WireQueryGeneration,
-                        anchor: datetime) -> list[GeneratedQueryPlan]:
-        default_window = _window_around(anchor)
+    def _to_query_plans(self, parsed: _WireQueryGeneration, anchor: datetime,
+                        event_times: dict | None = None
+                        ) -> list[GeneratedQueryPlan]:
         plans: list[GeneratedQueryPlan] = []
         for wq in parsed.queries:
-            intent = self._to_intent(wq.intent, default_window)
+            # window around the plan's own source event, when it names one
+            src = next((event_times[i] for i in wq.source_event_ids
+                        if event_times and i in event_times), None)
+            intent = self._to_intent(wq.intent, _window_around(src or anchor))
             if intent is None:
                 continue
             try:
@@ -456,7 +485,7 @@ class OpenAIProvider(AIProvider):
     def _to_evaluation(self, parsed: _WireEvaluation,
                        ctx: EvaluationContext) -> EvaluationOutput:
         valid_ids = {r.result_id for r in ctx.results}
-        default_window = _window_around(self._anchor_from_results(ctx))
+        default_window = _window_around(ctx.anchor or self._anchor_from_results(ctx))
 
         findings: list[KeyFinding] = []
         for f in parsed.key_findings:

@@ -9,7 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
 from .db import SessionLocal, init_db
-from .routers import investigations, queries, settings as settings_router, system
+from .routers import (casework, investigations, queries,
+                      settings as settings_router, system)
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -34,6 +35,7 @@ app.include_router(system.router)
 app.include_router(settings_router.router)
 app.include_router(investigations.router)
 app.include_router(queries.router)
+app.include_router(casework.router)
 
 
 @app.on_event("startup")
@@ -45,6 +47,12 @@ def _startup():
     try:
         appconfig.apply_overrides(db)   # DB setting overrides onto live settings
         connections.seed_from_env(db)   # first-run default Elastic connection
+        # incident questions for investigations created before they existed
+        from .models import Investigation
+        from .services import casework
+        for (inv_id,) in db.query(Investigation.id):
+            casework.seed_questions(db, inv_id)
+        db.commit()
     finally:
         db.close()
 

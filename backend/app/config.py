@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     # --- Elastic (the SIEM data source; credentials never reach the browser) ---
-    elastic_url: str = "http://localhost:9200"
+    elastic_url: str = "http://127.0.0.1:9200"
     elastic_username: str = "soc_app"
     elastic_password: str = ""
     elastic_api_key: str = ""          # preferred over basic auth when set
@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     # --- local / self-hosted model (Ollama, LM Studio, vLLM, llama.cpp, ...) ---
     # Any OpenAI-compatible /v1 chat-completions endpoint. Nothing leaves the
     # machine when this points at localhost.
-    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_base_url: str = "http://127.0.0.1:11434/v1"
     ollama_model: str = "llama3.1"
     ollama_api_key: str = ""                 # usually unused; some servers require one
     ollama_timeout_seconds: int = 180        # local inference can be slow

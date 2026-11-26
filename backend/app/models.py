@@ -44,7 +44,19 @@ class Investigation(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
     title: Mapped[str] = mapped_column(String(300))
     description: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[str] = mapped_column(String(20), default="open")  # open|closed
+    status: Mapped[str] = mapped_column(String(20), default="open")
+    # open | contained | closed
+    # -- analyst disposition (the case outcome; analyst-written only) --
+    hypothesis: Mapped[str] = mapped_column(Text, default="")
+    disposition: Mapped[str] = mapped_column(String(30), default="undetermined")
+    # undetermined | true_positive | false_positive | benign
+    severity: Mapped[str] = mapped_column(String(20), default="unknown")
+    # unknown | low | medium | high | critical
+    confidence: Mapped[str | None] = mapped_column(String(20))  # low|medium|high
+    root_cause: Mapped[str] = mapped_column(Text, default="")
+    first_malicious_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_malicious_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Data source this investigation queries. Null -> the default connection is
     # resolved at execution time (keeps older rows working).
     connection_id: Mapped[str | None] = mapped_column(String(32))
@@ -106,6 +118,19 @@ class TimelineEvent(Base):
     network: Mapped[dict | None] = mapped_column(JSON)            # transport, ports, dns
 
     outcome: Mapped[str | None] = mapped_column(String(30))       # success|failure
+
+    # -- typed Windows artifacts (persistence / lateral / session linkage) --
+    logon_type: Mapped[str | None] = mapped_column(String(40))
+    logon_id: Mapped[str | None] = mapped_column(String(40), index=True)
+    target_process: Mapped[str | None] = mapped_column(String(300))
+    granted_access: Mapped[str | None] = mapped_column(String(40))
+    registry_path: Mapped[str | None] = mapped_column(Text)
+    registry_value: Mapped[str | None] = mapped_column(Text)
+    service_name: Mapped[str | None] = mapped_column(String(300))
+    task_name: Mapped[str | None] = mapped_column(String(300))
+    script_block_text: Mapped[str | None] = mapped_column(Text)
+    pipe_name: Mapped[str | None] = mapped_column(String(300))
+
     extra: Mapped[dict | None] = mapped_column(JSON)              # normalized leftovers
 
     # -- trust-separated annotation layers (Part 17) --
@@ -114,6 +139,7 @@ class TimelineEvent(Base):
     confidence: Mapped[float | None] = mapped_column(Float)            # AI-assessed
     relevance: Mapped[str | None] = mapped_column(String(20))          # AI-assessed
     tags: Mapped[list | None] = mapped_column(JSON, default=list)
+    is_key: Mapped[bool] = mapped_column(Boolean, default=False)   # analyst-marked
 
     # -- ground truth + provenance (Part 7 / 9) --
     raw_content: Mapped[str] = mapped_column(Text)                # NEVER updated
@@ -168,6 +194,16 @@ class InvestigationQuery(Base):
     entities: Mapped[list] = mapped_column(JSON, default=list)    # [{type, value}]
 
     status: Mapped[str] = mapped_column(String(30), default="ready")
+    # Identity of the investigative question (intent + normalized params). Two
+    # queries with the same fingerprint and overlapping windows ask the same
+    # thing; generation folds the second into the first (duplicate_count).
+    fingerprint: Mapped[str | None] = mapped_column(String(64), index=True)
+    duplicate_count: Mapped[int] = mapped_column(Integer, default=0)
+    priority: Mapped[float] = mapped_column(Float, default=0.0)
+    priority_reasons: Mapped[list] = mapped_column(JSON, default=list)
+    question_key: Mapped[str | None] = mapped_column(String(40))
+    # Time of the event that motivated the query; retrieval centres on it.
+    anchor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Plain reference (not a hard FK) to avoid a query<->pivot cyclic dependency:
     # a query may originate from a pivot, and a pivot originates from a query.
     source_pivot_id: Mapped[str | None] = mapped_column(String(32))
@@ -216,6 +252,13 @@ class QueryExecution(Base):
     partial: Mapped[bool] = mapped_column(Boolean, default=False)   # timed_out/shard fail
     error: Mapped[str | None] = mapped_column(Text)
     executed_query: Mapped[dict | None] = mapped_column(JSON)       # audit: DSL as sent
+    # complete | truncated | partial | failed | empty -- how much of the answer
+    # we actually hold. Silence must never be mistaken for a negative.
+    completeness: Mapped[str | None] = mapped_column(String(20))
+    anchor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    window_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    facets: Mapped[dict | None] = mapped_column(JSON)   # backend counts over ALL hits
 
     query: Mapped[InvestigationQuery] = relationship(back_populates="executions")
     results: Mapped[list["QueryResult"]] = relationship(
@@ -237,6 +280,9 @@ class QueryResult(Base):
     timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     summary: Mapped[dict] = mapped_column(JSON)                   # normalized preview fields
     raw_content: Mapped[str] = mapped_column(Text)                # original event, verbatim
+    # The adapter's full normalized form, so promotion copies exactly the row
+    # the analyst approved instead of re-normalizing the raw text.
+    canonical: Mapped[dict | None] = mapped_column(JSON)
     added_event_id: Mapped[str | None] = mapped_column(String(32))  # set when promoted
     # Per-row evaluation verdict: relevant | relevant_new | irrelevant | None.
     # Set automatically on evaluation; overridable by the analyst.
@@ -255,7 +301,9 @@ class Evaluation(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
     execution_id: Mapped[str] = mapped_column(
         ForeignKey("query_executions.id", ondelete="CASCADE"), unique=True)
-    evaluated_by: Mapped[str] = mapped_column(String(30))         # heuristic|anthropic
+    evaluated_by: Mapped[str] = mapped_column(String(60))         # heuristic|anthropic
+    via: Mapped[str | None] = mapped_column(String(30))           # provider that answered
+    fallback_reason: Mapped[str | None] = mapped_column(Text)     # LLM failed -> rules
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     summary: Mapped[str] = mapped_column(Text)
@@ -306,6 +354,9 @@ class Entity(Base):
     kind: Mapped[str] = mapped_column(String(30))    # user|host|ip|hash|process|domain
     value: Mapped[str] = mapped_column(String(500))
     first_seen_event_id: Mapped[str | None] = mapped_column(String(32))
+    # Scope board (analyst-set): unchecked | suspected | compromised | cleared
+    scope_status: Mapped[str] = mapped_column(String(20), default="unchecked")
+    scope_note: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -341,6 +392,7 @@ class ProvenanceLink(Base):
     relation: Mapped[str] = mapped_column(String(30))
     to_type: Mapped[str] = mapped_column(String(30))
     to_id: Mapped[str] = mapped_column(String(32), index=True)
+    actor: Mapped[str | None] = mapped_column(String(20))   # analyst | automation
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -422,3 +474,47 @@ class EventCoverage(Base):
     evaluated: Mapped[bool] = mapped_column(Boolean, default=False)
 
     event: Mapped[TimelineEvent] = relationship(back_populates="coverage")
+
+
+# ---------------------------------------------------------------------------
+# Incident questions + containment actions (case management)
+# ---------------------------------------------------------------------------
+
+class InvestigationQuestion(Base):
+    """One incident question the investigation must answer (DFIQ-style).
+    Status and answer are analyst-written; query counts are derived."""
+    __tablename__ = "investigation_questions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    investigation_id: Mapped[str] = mapped_column(
+        ForeignKey("investigations.id", ondelete="CASCADE"), index=True)
+    key: Mapped[str] = mapped_column(String(40))          # builtin key or "custom"
+    text: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="unknown")
+    # unknown | partial | answered | not_applicable
+    answer: Mapped[str] = mapped_column(Text, default="")
+    evidence_event_ids: Mapped[list] = mapped_column(JSON, default=list)
+    sort: Mapped[int] = mapped_column(Integer, default=0)
+    builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ContainmentAction(Base):
+    """A response action handed off from the investigation. Tracked here,
+    never executed by this tool."""
+    __tablename__ = "containment_actions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    investigation_id: Mapped[str] = mapped_column(
+        ForeignKey("investigations.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(30))
+    target: Mapped[str] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(20), default="planned")
+    # planned | in_progress | done | not_needed
+    owner: Mapped[str] = mapped_column(String(200), default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow)

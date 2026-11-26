@@ -40,6 +40,12 @@ class AdapterExecutionResult:
     took_ms: int
     partial: bool = False             # timed out / shard failures
     warnings: list[str] = field(default_factory=list)
+    # Top values per field counted over ALL hits (not just stored records),
+    # when the backend can aggregate. Keys follow the facet contract.
+    facets: dict | None = None
+    # How the stored records were chosen when hits exceed the cap:
+    # "all" | "anchored" (nearest the anchor time) | "oldest-first".
+    strategy: str = "all"
 
 
 class QueryAdapter(ABC):
@@ -65,9 +71,11 @@ class QueryAdapter(ABC):
         Raises AdapterError for unsupported intents or missing params."""
 
     @abstractmethod
-    def execute(self, translated: TranslatedQuery, *,
-                max_results: int) -> AdapterExecutionResult:
-        """Run a translated query, bounded, and normalize the results."""
+    def execute(self, translated: TranslatedQuery, *, max_results: int,
+                anchor=None) -> AdapterExecutionResult:
+        """Run a translated query, bounded, and normalize the results. When
+        hits exceed max_results, adapters that can should return the records
+        nearest `anchor` (the time of the event under investigation)."""
 
     @abstractmethod
     def health(self) -> dict:

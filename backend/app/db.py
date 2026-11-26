@@ -46,18 +46,33 @@ def _ensure_columns() -> None:
     database was first created (create_all does not ALTER existing tables)."""
     if not settings.database_url.startswith("sqlite"):
         return
-    wanted = {
-        "investigations": [("connection_id", "VARCHAR(32)")],
-        "query_results": [("verdict", "VARCHAR(20)")],
-    }
+    # Every mapped column missing from an existing table is added, nullable,
+    # with the column's scalar Python default (if any) as the SQL default so
+    # existing rows read back a sensible value.
     with engine.begin() as conn:
-        for table, columns in wanted.items():
+        for table in Base.metadata.sorted_tables:
             existing = {row[1] for row in
-                        conn.exec_driver_sql(f"PRAGMA table_info({table})")}
-            for name, decl in columns:
-                if name not in existing:
-                    conn.exec_driver_sql(
-                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                        conn.exec_driver_sql(f"PRAGMA table_info({table.name})")}
+            if not existing:
+                continue          # created by create_all just now
+            for column in table.columns:
+                if column.name in existing:
+                    continue
+                decl = column.type.compile(dialect=engine.dialect)
+                default = ""
+                arg = getattr(column.default, "arg", None)
+                if isinstance(arg, bool):
+                    default = f" DEFAULT {int(arg)}"
+                elif isinstance(arg, (int, float)):
+                    default = f" DEFAULT {arg}"
+                elif isinstance(arg, str):
+                    default = " DEFAULT '" + arg.replace("'", "''") + "'"
+                elif isinstance(arg, (list, dict)) or (
+                        callable(arg) and getattr(arg, "__name__", "") in ("list",)):
+                    default = " DEFAULT '[]'"
+                conn.exec_driver_sql(
+                    f"ALTER TABLE {table.name} ADD COLUMN {column.name} "
+                    f"{decl}{default}")
 
 
 def get_db():

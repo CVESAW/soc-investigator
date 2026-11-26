@@ -50,6 +50,10 @@ export function EventDetails({ investigationId, event, queries, onNoteSaved, gua
     setSavingNote(false);
     if (r) { notify("Note saved."); onNoteSaved(); }
   };
+  const toggleKey = async () => {
+    const r = await guard(() => api.setKeyEvent(investigationId, e.id, !e.is_key));
+    if (r) { setFull({ ...e, ...r }); onNoteSaved(); }
+  };
   const saveTags = async () => {
     const list = tags.split(",").map((x) => x.trim()).filter(Boolean);
     const r = await guard(() => api.setTags(investigationId, e.id, list));
@@ -69,6 +73,10 @@ export function EventDetails({ investigationId, event, queries, onNoteSaved, gua
           {e.source_kind === "query_result" ? "from query result" : "pasted evidence"}
         </Badge>
         {e.source_system && <span className="chip">{e.source_system}</span>}
+        <button className={`sm ${e.is_key ? "primary" : ""}`} onClick={toggleKey}
+          title={e.is_key ? "Key event — part of the case backbone. Click to unmark." : "Mark as a key event"}>
+          {e.is_key ? "★ Key event" : "☆ Mark key"}
+        </button>
         <div className="spacer" />
         <div className="tabs" style={{ border: "none", padding: 0 }}>
           {(["fields", "raw", "provenance"] as const).map((x) => (
@@ -100,7 +108,22 @@ export function EventDetails({ investigationId, event, queries, onNoteSaved, gua
                 {e.file_hash_sha256 && <Kv k="SHA-256" v={e.file_hash_sha256} />}
                 {e.network?.dns_question != null &&
                   <Kv k="DNS query" v={String(e.network.dns_question)} />}
+                {e.logon_type && <Kv k="Logon type" v={e.logon_type} />}
+                {e.logon_id && <Kv k="Logon ID" v={e.logon_id} />}
+                {e.target_process && <Kv k="Target process" v={e.target_process} />}
+                {e.granted_access && <Kv k="Granted access" v={e.granted_access} />}
+                {e.registry_path && <Kv k="Registry path" v={e.registry_path} />}
+                {e.registry_value && <Kv k="Registry value" v={e.registry_value} />}
+                {e.service_name && <Kv k="Service" v={e.service_name} />}
+                {e.task_name && <Kv k="Scheduled task" v={e.task_name} />}
+                {e.pipe_name && <Kv k="Named pipe" v={e.pipe_name} />}
               </div>
+              {e.script_block_text && (
+                <>
+                  <div className="section-title">Script block</div>
+                  <pre className="codeblock" style={{ maxHeight: 260 }}>{e.script_block_text}</pre>
+                </>
+              )}
               {/* AI layer -- clearly marked as inferred */}
               {e.ai_context && (
                 <>

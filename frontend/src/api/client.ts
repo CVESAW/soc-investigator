@@ -1,6 +1,8 @@
 import type {
-  AppSettings, Connection, ConnectorCatalogEntry, Evaluation, ExecutionBrief,
-  Health, Investigation, Query, ResultsPage, TimelineEvent,
+  ActionKind, ActionStatus, AppSettings, AutoRunSummary, BulkResult, CaseAction,
+  Connection, ConnectorCatalogEntry, Evaluation, ExecutionBrief, Facets, Health,
+  Investigation, InvestigationPatch, Pivot, Query, Question, QuestionStatus,
+  ResultsPage, ScopeEntity, ScopeStatus, TimelineEvent,
 } from "./types";
 
 // Single choke point for all backend calls. The browser talks ONLY to this
@@ -39,6 +41,42 @@ export const api = {
     req<Investigation>("GET", `/api/investigations/${id}`),
   deleteInvestigation: (id: string) =>
     req<void>("DELETE", `/api/investigations/${id}`),
+  // Closing is gated server-side: unmet criteria -> 409 unless force is set.
+  updateInvestigation: (id: string, patch: InvestigationPatch) =>
+    req<Investigation>("PATCH", `/api/investigations/${id}`, patch),
+  closeCheck: (id: string) =>
+    req<{ ok: boolean; unmet: string[] }>("GET", `/api/investigations/${id}/close-check`),
+  getBrief: (id: string) =>
+    req<{ text: string }>("GET", `/api/investigations/${id}/brief`),
+
+  // ---- incident questions ----
+  listQuestions: (invId: string) =>
+    req<Question[]>("GET", `/api/investigations/${invId}/questions`),
+  addQuestion: (invId: string, text: string) =>
+    req<Question>("POST", `/api/investigations/${invId}/questions`, { text }),
+  updateQuestion: (qid: string, patch: {
+    status?: QuestionStatus; answer?: string; evidence_event_ids?: string[];
+  }) => req<Question>("PATCH", `/api/questions/${qid}`, patch),
+  deleteQuestion: (qid: string) => req<void>("DELETE", `/api/questions/${qid}`),
+
+  // ---- scope board ----
+  getScope: (invId: string) =>
+    req<ScopeEntity[]>("GET", `/api/investigations/${invId}/scope`),
+  updateEntity: (entityId: string, patch: { scope_status?: ScopeStatus; scope_note?: string }) =>
+    req<ScopeEntity>("PATCH", `/api/entities/${entityId}`, patch),
+
+  // ---- containment actions ----
+  listActions: (invId: string) =>
+    req<CaseAction[]>("GET", `/api/investigations/${invId}/actions`),
+  createAction: (invId: string, body: {
+    kind: ActionKind; target: string; owner?: string; notes?: string; status?: ActionStatus;
+  }) => req<CaseAction>("POST", `/api/investigations/${invId}/actions`, body),
+  updateAction: (actionId: string, patch: {
+    kind?: ActionKind; target?: string; status?: ActionStatus; owner?: string; notes?: string;
+  }) => req<CaseAction>("PATCH", `/api/actions/${actionId}`, patch),
+  deleteAction: (actionId: string) => req<void>("DELETE", `/api/actions/${actionId}`),
+  suggestActions: (invId: string) =>
+    req<CaseAction[]>("POST", `/api/investigations/${invId}/actions/suggest`),
 
   getTimeline: (invId: string, params: Record<string, string> = {}) => {
     const qs = new URLSearchParams(params).toString();
@@ -55,6 +93,9 @@ export const api = {
   setTags: (invId: string, eventId: string, tags: string[]) =>
     req<TimelineEvent>(
       "PUT", `/api/investigations/${invId}/events/${eventId}/tags`, { tags }),
+  setKeyEvent: (invId: string, eventId: string, isKey: boolean) =>
+    req<TimelineEvent>(
+      "PUT", `/api/investigations/${invId}/events/${eventId}/key`, { is_key: isKey }),
   addResultsToTimeline: (invId: string, resultIds: string[]) =>
     req<{ added: TimelineEvent[]; count: number }>(
       "POST", `/api/investigations/${invId}/timeline/add-results`,
@@ -67,9 +108,7 @@ export const api = {
     req<{ scope: string; created: Query[]; count: number }>(
       "POST", `/api/investigations/${invId}/generate`, { scope }),
   autoRun: (invId: string, mode: "full" | "configured" = "full") =>
-    req<{ generated: number; executed: number; evaluated: number;
-          pivots_accepted: number; errors: string[]; capped: boolean }>(
-      "POST", `/api/investigations/${invId}/auto-run`, { mode }),
+    req<AutoRunSummary>("POST", `/api/investigations/${invId}/auto-run`, { mode }),
   listQueries: (invId: string) =>
     req<Query[]>("GET", `/api/investigations/${invId}/queries`),
   getQuery: (queryId: string) => req<Query>("GET", `/api/queries/${queryId}`),
@@ -84,10 +123,17 @@ export const api = {
     req<Query>("POST", `/api/queries/${queryId}/reject`),
   restoreQuery: (queryId: string) =>
     req<Query>("POST", `/api/queries/${queryId}/restore`),
+  // execute runs sequentially and synchronously on the server.
+  bulkQueries: (queryIds: string[], action: "execute" | "reject" | "restore") =>
+    req<BulkResult>("POST", "/api/queries/bulk", { query_ids: queryIds, action }),
 
   execute: (queryId: string) =>
     req<{ execution: ExecutionBrief; error?: string }>(
       "POST", `/api/queries/${queryId}/execute`),
+  getExecution: (executionId: string) =>
+    req<ExecutionBrief>("GET", `/api/executions/${executionId}`),
+  getFacets: (executionId: string) =>
+    req<Facets>("GET", `/api/executions/${executionId}/facets`),
   getResults: (executionId: string, params: Record<string, string> = {}) => {
     const qs = new URLSearchParams(params).toString();
     return req<ResultsPage>(
@@ -115,6 +161,11 @@ export const api = {
     req<Query>("POST", `/api/pivots/${pivotId}/accept`),
   dismissPivot: (pivotId: string) =>
     req<{ ok: boolean }>("POST", `/api/pivots/${pivotId}/dismiss`),
+  listPivots: (invId: string, status?: Pivot["status"]) =>
+    req<Pivot[]>(
+      "GET", `/api/investigations/${invId}/pivots${status ? "?status=" + status : ""}`),
+  bulkPivots: (pivotIds: string[], action: "accept" | "dismiss") =>
+    req<BulkResult>("POST", "/api/pivots/bulk", { pivot_ids: pivotIds, action }),
 
   // ---- settings / connectors ----
   connectorCatalog: () =>

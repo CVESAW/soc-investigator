@@ -8,6 +8,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 export interface Column<T> {
   key: string;
   label: string;
+  header?: React.ReactNode;                   // replaces the label in the header cell
   width: number;                              // px
   render?: (row: T) => React.ReactNode;       // default: String(row[key])
   sortValue?: (row: T) => string | number;    // default: row[key]
@@ -83,7 +84,7 @@ export function DataTable<T>({
               onClick={() => clickSort(c)}
               title={c.sortable === false ? undefined : `Sort by ${c.label}`}
             >
-              <span className="th-label">{c.label}</span>
+              {c.header ?? <span className="th-label">{c.label}</span>}
               {sort?.key === c.key && (
                 <span className="th-sort">{sort.dir === "asc" ? "▲" : "▼"}</span>
               )}
@@ -135,4 +136,47 @@ export function DataTable<T>({
       </div>
     </div>
   );
+}
+
+// ---- multi-select (checkbox column + bulk toolbars) ----
+
+/** Picked-row bookkeeping for bulk actions. Picks that vanish from `rows`
+ *  (filtered away, deleted) are dropped so a bulk action never touches them. */
+export interface RowSelection {
+  picked: Set<string>;
+  toggle: (key: string) => void;
+  toggleAll: () => void;
+  all: boolean;
+  clear: () => void;
+}
+
+export function useRowSelection<T>(rows: T[], rowKey: (row: T) => string): RowSelection {
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const keys = useMemo(() => new Set(rows.map(rowKey)), [rows]);   // eslint-disable-line
+  const live = useMemo(
+    () => new Set(Array.from(picked).filter((k) => keys.has(k))), [picked, keys]);
+  const toggle = (k: string) => setPicked((prev) => {
+    const n = new Set(prev);
+    n.has(k) ? n.delete(k) : n.add(k);
+    return n;
+  });
+  const all = keys.size > 0 && live.size === keys.size;
+  const toggleAll = () => setPicked(all ? new Set() : new Set(keys));
+  return { picked: live, toggle, toggleAll, all, clear: () => setPicked(new Set()) };
+}
+
+export function selectColumn<T>(
+  sel: RowSelection, rowKey: (row: T) => string,
+): Column<T> {
+  return {
+    key: "_pick", label: "", width: 28, sortable: false,
+    header: (
+      <input type="checkbox" checked={sel.all} title="select all"
+        onChange={sel.toggleAll} onClick={(e) => e.stopPropagation()} />
+    ),
+    render: (r) => (
+      <input type="checkbox" checked={sel.picked.has(rowKey(r))}
+        onClick={(e) => e.stopPropagation()} onChange={() => sel.toggle(rowKey(r))} />
+    ),
+  };
 }

@@ -92,7 +92,7 @@ class WazuhAdapter(QueryAdapter):
                                query_language="Wazuh Indexer Query DSL",
                                index=self.index, body=body)
 
-    def execute(self, translated, *, max_results):
+    def execute(self, translated, *, max_results, anchor=None):
         started = time.time()
         body = json.loads(json.dumps(translated.body))
         body["size"] = min(500, max_results)

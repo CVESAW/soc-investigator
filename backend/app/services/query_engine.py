@@ -9,6 +9,7 @@ separation of Generate, Execute and Evaluate as distinct explicit actions.
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import datetime, timezone
 
@@ -21,7 +22,7 @@ from ..models import (EventCoverage, Evaluation, InvestigationQuery,
                      SuggestedPivot, TimelineEvent)
 from ..schemas.ai import GeneratedQueryPlan, PivotSuggestion
 from ..schemas.intents import QueryIntent, TimeWindow
-from . import connections, provenance
+from . import casework, connections, provenance, queue, templates
 from .adapters import AdapterError
 from .ai import EvaluationContext, EventForAI, ResultForAI, get_provider
 from .engine import EngineError, _canonical_from_event, get_investigation
@@ -72,24 +73,76 @@ def generate_queries(db: Session, inv_id: str, scope: str) -> list[Investigation
     if not ai_events:
         return []
 
+    case = casework.case_context(db, inv_id)
     provider = get_provider()
-    output = provider.generate_queries(ai_events, scope=scope)
+    provider.clear_fallback()
+    output = provider.generate_queries(ai_events, scope=scope,
+                                       case_brief=case.text)
+    generated_by = _provider_label(provider)
+
+    # Questions the analyst rejected (a query) or dismissed (a pivot) are not
+    # re-proposed by generation.
+    refused = case.dismissed_fingerprints | {
+        q.fingerprint for q in db.query(InvestigationQuery).filter(
+            InvestigationQuery.investigation_id == inv_id,
+            InvestigationQuery.status == "rejected",
+            InvestigationQuery.fingerprint.isnot(None))}
 
     _conn, adapter = _inv_adapter(db, inv_id)
     created: list[InvestigationQuery] = []
     for plan in output.queries:
-        query = _persist_generated_query(db, inv_id, plan, scope, provider.name,
-                                         uncovered_by_event, adapter)
+        query = _persist_generated_query(db, inv_id, plan, scope, generated_by,
+                                         uncovered_by_event, adapter, refused)
         if query is not None:
             created.append(query)
+    queue.prioritize(db, inv_id, created)
     db.commit()
     return created
+
+
+def _provider_label(provider) -> str:
+    """Provider name, marked when the rule engine answered for an LLM."""
+    reason = provider.take_fallback()
+    if reason and provider.name != "heuristic":
+        return f"heuristic (fallback from {provider.name})"
+    return provider.name
 
 
 def _persist_generated_query(db: Session, inv_id: str, plan: GeneratedQueryPlan,
                              scope: str, generated_by: str,
                              uncovered_by_event: dict[str, set[str]],
-                             adapter) -> InvestigationQuery | None:
+                             adapter, refused: set[str] | None = None
+                             ) -> InvestigationQuery | None:
+    # Placeholder or malformed parameters never reach the SIEM.
+    if templates.invalid_params(plan.intent.params):
+        return None
+    source_ids = [i for i in plan.source_event_ids
+                  if (ev := db.get(TimelineEvent, i)) is not None
+                  and ev.investigation_id == inv_id]
+    fp = queue.fingerprint(plan.intent.intent_key, plan.intent.params)
+    if refused and fp in refused:
+        for event_id in source_ids:          # covered: the analyst said no
+            _mark_covered(db, event_id, plan.intent.intent_key, None)
+        return None
+
+    # Same question already asked (or queued) over this window: fold this
+    # generation into it instead of creating a duplicate query.
+    existing = queue.find_duplicate(db, inv_id, fp, plan.intent.time_range.gte,
+                                    plan.intent.time_range.lte)
+    if existing is not None:
+        existing.duplicate_count = (existing.duplicate_count or 0) + 1
+        if queue.widen_window(existing, plan.intent.time_range.gte,
+                              plan.intent.time_range.lte):
+            _retranslate(existing, adapter)
+        for event_id in source_ids:
+            if not db.query(QuerySourceEvent).filter(
+                    QuerySourceEvent.query_id == existing.id,
+                    QuerySourceEvent.event_id == event_id).first():
+                db.add(QuerySourceEvent(query_id=existing.id, event_id=event_id))
+            _mark_covered(db, event_id, plan.intent.intent_key, existing.id)
+        db.flush()
+        return None
+
     # Translate the intent now so the read-only backend query is available and
     # any unsupported intent is rejected before we persist a broken query. An
     # intent this connector's platform cannot express is dropped here.
@@ -97,6 +150,10 @@ def _persist_generated_query(db: Session, inv_id: str, plan: GeneratedQueryPlan,
         translated = adapter.translate(plan.intent)
     except AdapterError:
         return None
+
+    anchor = None
+    if source_ids:
+        anchor = _aware(db.get(TimelineEvent, source_ids[0]).timestamp)
 
     query = InvestigationQuery(
         investigation_id=inv_id,
@@ -111,15 +168,15 @@ def _persist_generated_query(db: Session, inv_id: str, plan: GeneratedQueryPlan,
         query_body=translated.body,
         entities=[e.model_dump() for e in plan.entities],
         status="ready",
+        fingerprint=fp,
+        question_key=queue.question_for(plan.intent.intent_key),
+        anchor_at=anchor,
     )
     db.add(query)
     db.flush()
 
     # Link source events + advance coverage + provenance.
-    for event_id in plan.source_event_ids:
-        event = db.get(TimelineEvent, event_id)
-        if event is None or event.investigation_id != inv_id:
-            continue
+    for event_id in source_ids:
         db.add(QuerySourceEvent(query_id=query.id, event_id=event_id))
         provenance.record(db, inv_id, "event", event_id, "generated",
                           "query", query.id)
@@ -127,8 +184,20 @@ def _persist_generated_query(db: Session, inv_id: str, plan: GeneratedQueryPlan,
     return query
 
 
-def _mark_covered(db: Session, event_id: str, intent_key: str, query_id: str
-                  ) -> None:
+def _retranslate(query: InvestigationQuery, adapter) -> None:
+    intent = QueryIntent(
+        intent_key=query.intent_key, params=query.intent_params,
+        time_range=TimeWindow(gte=_aware(query.time_range_start),
+                              lte=_aware(query.time_range_end)),
+        limit=settings.max_results_per_execution)
+    try:
+        query.query_body = adapter.translate(intent).body
+    except AdapterError:
+        pass
+
+
+def _mark_covered(db: Session, event_id: str, intent_key: str,
+                  query_id: str | None) -> None:
     row = db.execute(
         select(EventCoverage).where(EventCoverage.event_id == event_id,
                                     EventCoverage.intent_key == intent_key)
@@ -140,7 +209,8 @@ def _mark_covered(db: Session, event_id: str, intent_key: str, query_id: str
         row = EventCoverage(event_id=event_id, intent_key=intent_key)
         db.add(row)
     if row.query_id is None:
-        row.query_id = query_id
+        # a refused angle is covered without a query (sentinel "-")
+        row.query_id = query_id or "-"
 
 
 # ---------------------------------------------------------------------------
@@ -185,8 +255,13 @@ def create_manual_query(db: Session, inv_id: str, *, title: str,
         query_body=translated.body,
         entities=[],
         status="ready",
+        fingerprint=queue.fingerprint(intent.intent_key, intent.params),
+        anchor_at=intent.time_range.gte + (intent.time_range.lte -
+                                           intent.time_range.gte) / 2,
     )
     db.add(query)
+    db.flush()
+    queue.prioritize(db, inv_id, [query])
     db.commit()
     return query
 
@@ -214,7 +289,7 @@ def restore_query(db: Session, query_id: str) -> InvestigationQuery:
 
 
 def _status_from_history(query: InvestigationQuery) -> str:
-    executions = sorted(query.executions, key=lambda e: e.started_at)
+    executions = sorted(query.executions, key=lambda e: e.started_at.replace(tzinfo=None))
     if not executions:
         return "ready"
     last = executions[-1]
@@ -236,7 +311,9 @@ def execute_query(db: Session, query_id: str) -> QueryExecution:
     if query.status == "rejected":
         raise EngineError("This query was rejected. Restore it before running.")
 
-    execution = QueryExecution(query_id=query.id, status="running")
+    anchor = _aware(query.anchor_at) if query.anchor_at else None
+    execution = QueryExecution(query_id=query.id, status="running",
+                               anchor_at=anchor)
     db.add(execution)
     query.status = "running"
     db.flush()
@@ -254,17 +331,22 @@ def execute_query(db: Session, query_id: str) -> QueryExecution:
         _conn, adapter = _inv_adapter(db, query.investigation_id)
         translated = adapter.translate(intent)
         execution.executed_query = translated.body
-        result = adapter.execute(
-            translated, max_results=settings.max_results_per_execution)
+        kwargs = {"max_results": settings.max_results_per_execution}
+        if "anchor" in inspect.signature(adapter.execute).parameters:
+            kwargs["anchor"] = anchor            # adapters predating anchors
+        result = adapter.execute(translated, **kwargs)
     except AdapterError as exc:
         execution.status = "failed"
+        execution.completeness = "failed"
         execution.error = str(exc)
         execution.finished_at = _now()
         query.status = "failed"
         db.commit()
         return execution
 
+    times = []
     for i, record in enumerate(result.records):
+        times.append(record.event.timestamp)
         db.add(QueryResult(
             execution_id=execution.id,
             seq=i,
@@ -272,7 +354,12 @@ def execute_query(db: Session, query_id: str) -> QueryExecution:
             timestamp=record.event.timestamp,
             summary=_result_summary(record.event),
             raw_content=record.raw_content,
+            canonical=record.event.model_dump(mode="json",
+                                              exclude={"raw_content"}),
         ))
+    if times:
+        execution.window_start, execution.window_end = min(times), max(times)
+    execution.facets = result.facets
 
     execution.status = "complete"
     execution.finished_at = _now()
@@ -281,12 +368,58 @@ def execute_query(db: Session, query_id: str) -> QueryExecution:
     execution.total_is_exact = result.total_is_exact
     execution.stored_results = len(result.records)
     execution.partial = result.partial
+    execution.completeness = _completeness(result.total_hits, len(result.records),
+                                           result.partial, result.total_is_exact)
+    if result.warnings:
+        execution.error = " ".join(result.warnings)[:2000]
     query.status = "evaluation_pending"
 
     # mark coverage rows executed for this query's intent
     _advance_coverage_executed(db, query)
     db.commit()
     return execution
+
+
+def _completeness(total: int | None, stored: int, partial: bool,
+                  exact: bool = True) -> str:
+    if partial:
+        return "partial"
+    if not total:
+        return "empty"
+    if stored < total or not exact:
+        return "truncated"
+    return "complete"
+
+
+def completeness_note(e: QueryExecution) -> str:
+    """Analyst-facing sentence saying how much of the answer we hold."""
+    c = e.completeness or ("failed" if e.status == "failed" else None)
+    total = e.total_hits or 0
+    plus = "" if e.total_is_exact else "+"
+    if e.status == "running":
+        return "Running."
+    if c == "failed":
+        return ("The search FAILED - this is not a negative result. "
+                f"{(e.error or '').strip()}").strip()
+    if c == "partial":
+        return ("The search was PARTIAL (backend timeout or shard failure): "
+                f"{e.stored_results} row(s) stored of {total:,}{plus} hits. "
+                "Missing rows are not evidence of absence.")
+    if c == "empty":
+        return "0 hits on a complete search of the window - a real negative."
+    if c == "truncated":
+        where = ("nearest the triggering event" if e.anchor_at
+                 else "earliest in the window")
+        span = ""
+        if e.window_start and e.window_end:
+            span = (f" ({_aware(e.window_start):%Y-%m-%d %H:%M:%S} - "
+                    f"{_aware(e.window_end):%H:%M:%S}Z)")
+        return (f"TRUNCATED: holding {e.stored_results:,} of {total:,}{plus} "
+                f"hits, the ones {where}{span}. Facet counts cover all hits; "
+                "narrow the query to see the rest.")
+    if c == "complete":
+        return f"Complete: all {total:,} hit(s) stored."
+    return f"{total:,}{plus} hit(s); {e.stored_results:,} stored."
 
 
 def _advance_coverage_executed(db: Session, query: InvestigationQuery) -> None:
@@ -333,6 +466,7 @@ def evaluate_execution(db: Session, execution_id: str) -> Evaluation:
     on_timeline = {r.id for r in results
                    if r.added_event_id or (r.source_ref and r.source_ref in timeline_refs)}
 
+    case = casework.case_context(db, query.investigation_id)
     ctx = EvaluationContext(
         query_title=query.title,
         query_objective=query.objective,
@@ -345,14 +479,23 @@ def evaluate_execution(db: Session, execution_id: str) -> Evaluation:
         results=[ResultForAI(result_id=r.id, summary=r.summary,
                              raw_excerpt=r.raw_content[:2000]) for r in results],
         on_timeline_result_ids=on_timeline,
+        case_brief=case.text,
+        anchor=_query_anchor(query),
+        completeness=execution.completeness or "complete",
+        completeness_note=completeness_note(execution),
     )
 
     provider = get_provider()
+    provider.clear_fallback()
     output = provider.evaluate_results(ctx)
+    fallback = provider.take_fallback() if provider.name != "heuristic" else None
 
     evaluation = Evaluation(
         execution_id=execution.id,
-        evaluated_by=provider.name,
+        evaluated_by=(f"heuristic (fallback from {provider.name})"
+                      if fallback else provider.name),
+        via="heuristic" if fallback else provider.name,
+        fallback_reason=fallback,
         summary=output.summary,
         relevance=output.relevance,
         relevance_explanation=output.relevance_explanation,
@@ -364,8 +507,12 @@ def evaluate_execution(db: Session, execution_id: str) -> Evaluation:
     provenance.record(db, query.investigation_id, "execution", execution.id,
                       "evaluated", "evaluation", evaluation.id)
 
-    # persist suggested pivots (Part 4)
+    # persist suggested pivots (Part 4) -- only grounded, novel ones
+    known = _known_values(db, query, results)
+    seen: set[str] = set()
     for pv in output.suggested_pivots:
+        if not _pivot_admissible(db, query, pv, known, case, seen):
+            continue
         pivot_row = _persist_pivot(db, evaluation, pv)
         provenance.record(db, query.investigation_id, "evaluation",
                           evaluation.id, "suggested", "pivot", pivot_row.id)
@@ -452,6 +599,64 @@ def ai_review_all_results(db: Session, execution_id: str) -> dict:
     return {"reviewed": len(results), "provider": provider.name, **counts}
 
 
+def _query_anchor(query: InvestigationQuery) -> datetime | None:
+    if query.anchor_at:
+        return _aware(query.anchor_at)
+    if query.time_range_start and query.time_range_end:
+        s, e = _aware(query.time_range_start), _aware(query.time_range_end)
+        return s + (e - s) / 2
+    return None
+
+
+# parameters naming an entity that must be observed somewhere in the case
+_GROUNDED_PARAMS = ("user", "host", "ip", "hash", "domain", "process", "logon_id")
+
+
+def _known_values(db: Session, query: InvestigationQuery,
+                  results: list[QueryResult]) -> set[str]:
+    """Every value a pivot may legitimately name: the evaluated rows, the
+    query's own parameters, and entities already in the investigation."""
+    from ..models import Entity
+    known: set[str] = set()
+    for r in results:
+        for v in (r.summary or {}).values():
+            if isinstance(v, str):
+                known.add(v.lower())
+        known.add((r.raw_content or "")[:20000].lower())
+    for v in (query.intent_params or {}).values():
+        if isinstance(v, str):
+            known.add(v.lower())
+    for (v,) in db.query(Entity.value).filter(
+            Entity.investigation_id == query.investigation_id):
+        known.add(v.lower())
+    return known
+
+
+def _pivot_admissible(db: Session, query: InvestigationQuery,
+                      pv: PivotSuggestion, known: set[str],
+                      case, seen: set[str]) -> bool:
+    params = pv.intent.params
+    if templates.invalid_params(params):
+        return False
+    for name in _GROUNDED_PARAMS:
+        v = params.get(name)
+        if v is None:
+            continue
+        needle = str(v).lower()
+        if needle not in known and not any(needle in k for k in known
+                                           if len(k) > len(needle)):
+            return False                  # names something never observed
+    fp = queue.fingerprint(pv.intent.intent_key, params)
+    if fp in seen or fp in case.dismissed_fingerprints:
+        return False
+    seen.add(fp)
+    if queue.find_duplicate(db, query.investigation_id, fp,
+                            pv.intent.time_range.gte,
+                            pv.intent.time_range.lte) is not None:
+        return False                      # that question is already queued/run
+    return True
+
+
 def _persist_pivot(db: Session, evaluation: Evaluation, pv: PivotSuggestion
                    ) -> SuggestedPivot:
     row = SuggestedPivot(
@@ -499,6 +704,19 @@ def accept_pivot(db: Session, pivot_id: str) -> InvestigationQuery:
         if existing:
             return existing
 
+    fp = queue.fingerprint(pivot.intent_key, pivot.intent_params or {})
+    duplicate = queue.find_duplicate(db, inv_id, fp, pivot.time_range_start,
+                                     pivot.time_range_end)
+    if duplicate is not None:
+        # the question is already in the queue: point the pivot at it
+        pivot.status = "accepted"
+        pivot.accepted_query_id = duplicate.id
+        duplicate.duplicate_count = (duplicate.duplicate_count or 0) + 1
+        provenance.record(db, inv_id, "pivot", pivot.id, "accepted", "query",
+                          duplicate.id)
+        db.commit()
+        return duplicate
+
     intent = QueryIntent(
         intent_key=pivot.intent_key,
         params=pivot.intent_params,
@@ -529,9 +747,13 @@ def accept_pivot(db: Session, pivot_id: str) -> InvestigationQuery:
         entities=pivot.entities,
         status="ready",                       # ready, NOT running -- no auto-exec
         source_pivot_id=pivot.id,
+        fingerprint=fp,
+        question_key=queue.question_for(pivot.intent_key),
+        anchor_at=_query_anchor(source_query),
     )
     db.add(query)
     db.flush()
+    queue.prioritize(db, inv_id, [query])
 
     pivot.status = "accepted"
     pivot.accepted_query_id = query.id
@@ -576,6 +798,16 @@ def _result_summary(event) -> dict:
         "outcome": event.outcome,
         "source_system": event.source_system,
         "dns_question": event.network.dns_question if event.network else None,
+        "logon_type": event.logon_type,
+        "logon_id": event.logon_id,
+        "target_process": event.target_process,
+        "granted_access": event.granted_access,
+        "registry_path": event.registry_path,
+        "registry_value": (event.registry_value or "")[:300] or None,
+        "service_name": event.service_name,
+        "task_name": event.task_name,
+        "pipe_name": event.pipe_name,
+        "script_excerpt": (event.script_block_text or "")[:400] or None,
     }.items() if v is not None}
 
 

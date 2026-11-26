@@ -74,6 +74,18 @@ class CanonicalEvent(BaseModel):
     file_path: str | None = None
     file_hash: FileHashes | None = None
 
+    # --- typed Windows artifacts (session linkage, persistence, injection) ---
+    logon_type: str | None = None         # Interactive | Network | RemoteInteractive ...
+    logon_id: str | None = None           # session key: joins processes to their logon
+    target_process: str | None = None     # process accessed / injected into
+    granted_access: str | None = None     # access mask on process access
+    registry_path: str | None = None
+    registry_value: str | None = None     # data written (Details / data.strings)
+    service_name: str | None = None
+    task_name: str | None = None
+    script_block_text: str | None = None  # PowerShell 4104 / 4103 payload
+    pipe_name: str | None = None
+
     # --- source / provenance ---
     source_system: str | None = None      # e.g. windows.sysmon_operational
     original_event_reference: str | None = None   # e.g. "soc-events-apt29-day1/_id"
@@ -87,5 +99,6 @@ class CanonicalEvent(BaseModel):
 
 
 class ExtractedEntity(BaseModel):
-    kind: Literal["user", "host", "ip", "hash", "process", "domain"]
+    kind: Literal["user", "host", "ip", "hash", "process", "domain",
+                  "registry", "service", "file"]
     value: str

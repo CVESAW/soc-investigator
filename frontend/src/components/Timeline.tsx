@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import type { TimelineEvent } from "../api/types";
-import { categoryBadge, fmtTime, outcomeBadge } from "./ui";
+import { categoryBadge, fmtTime, outcomeBadge, PopOutButton } from "./ui";
 import { Column, DataTable } from "./DataTable";
 
 interface Props {
@@ -11,6 +11,28 @@ interface Props {
   onAutoRun: () => void;
   busy: boolean;
   uncovered: number;
+  /** Omitted when the timeline is already in its own window. */
+  onPopOut?: () => void;
+  /** Flip an event's key-event flag (the star column). */
+  onToggleKey?: (event: TimelineEvent) => void;
+}
+
+const STAR_KEY = "is_key";
+
+function starColumn(onToggle?: (e: TimelineEvent) => void): Column<TimelineEvent> {
+  return {
+    key: STAR_KEY, label: "★", width: 30,
+    sortValue: (e) => (e.is_key ? 0 : 1),
+    title: (e) => e.is_key ? "Key event — click to unmark" : "Mark as key event",
+    render: (e) => (
+      <span
+        className={`star ${e.is_key ? "on" : ""} ${onToggle ? "clickable" : ""}`}
+        onClick={onToggle ? (ev) => { ev.stopPropagation(); onToggle(e); } : undefined}
+      >
+        {e.is_key ? "★" : "☆"}
+      </span>
+    ),
+  };
 }
 
 const COLUMNS: Column<TimelineEvent>[] = [
@@ -64,9 +86,13 @@ const COLUMNS: Column<TimelineEvent>[] = [
   },
 ];
 
-export function Timeline({ events, selectedId, onSelect, onGenerate, onAutoRun, busy, uncovered }: Props) {
+export function Timeline({ events, selectedId, onSelect, onGenerate, onAutoRun, busy, uncovered, onPopOut, onToggleKey }: Props) {
   const [filter, setFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
+  const [keyOnly, setKeyOnly] = useState(false);
+  const columns = useMemo(() => [starColumn(onToggleKey), ...COLUMNS], [onToggleKey]);
+  const keyCount = useMemo(() => events.filter((e) => e.is_key).length, [events]);
+  const [menu, setMenu] = useState(false);
 
   const types = useMemo(
     () => Array.from(new Set(events.map((e) => e.event_type).filter(Boolean))).sort() as string[],
@@ -76,12 +102,13 @@ export function Timeline({ events, selectedId, onSelect, onGenerate, onAutoRun, 
     const needle = filter.toLowerCase();
     return events.filter((e) => {
       if (typeFilter && e.event_type !== typeFilter) return false;
+      if (keyOnly && !e.is_key) return false;
       if (!needle) return true;
       return ((e.activity || "") + (e.user || "") + (e.host || "") +
         (e.process_command_line || "") + (e.source_ip || "") +
         (e.analyst_notes || "")).toLowerCase().includes(needle);
     });
-  }, [events, filter, typeFilter]);
+  }, [events, filter, typeFilter, keyOnly]);
 
   return (
     <div className="pane">
@@ -89,30 +116,47 @@ export function Timeline({ events, selectedId, onSelect, onGenerate, onAutoRun, 
         <h2>Main Timeline</h2>
         <span className="hint">{filtered.length}/{events.length}</span>
         <div className="spacer" />
-        <button
-          className="primary"
-          disabled={busy || events.length === 0}
-          onClick={() => onGenerate("new")}
-          title="Generate queries only for investigative angles not yet covered"
-        >
-          {busy ? <span className="spin" /> : "＋"} Generate — New Events
-          {uncovered > 0 && <span style={{ marginLeft: 6, opacity: .8 }}>({uncovered})</span>}
-        </button>
-        <button
-          disabled={busy || events.length === 0}
-          onClick={() => onGenerate("all")}
-          title="Broader reassessment of the ENTIRE timeline, including relationships and prior results"
-        >
-          Generate — All Events
-        </button>
-        <button
-          className="good"
-          disabled={busy || events.length === 0}
-          onClick={onAutoRun}
-          title="Auto-investigate now: generate, run, and evaluate queries in one pass (enumerate pivots if enabled in Settings). Bounded by the caps in Settings › Automation."
-        >
-          {busy ? <span className="spin" /> : "⚡"} Auto-investigate
-        </button>
+        <div className="menu-wrap">
+          <div className="split-btn">
+            <button
+              className="primary"
+              disabled={busy || events.length === 0}
+              onClick={() => onGenerate("new")}
+              title="Generate queries for investigative angles not yet covered by the timeline"
+            >
+              {busy ? <span className="spin" /> : "⚡"} Investigate
+              {uncovered > 0 && <span style={{ marginLeft: 6, opacity: .8 }}>({uncovered})</span>}
+            </button>
+            <button
+              className="primary caret"
+              disabled={busy || events.length === 0}
+              title="More ways to investigate"
+              onClick={() => setMenu((m) => !m)}
+            >▾</button>
+          </div>
+          {menu && (
+            <>
+              <div className="menu-overlay" onClick={() => setMenu(false)} />
+              <div className="menu right">
+                <button onClick={() => { setMenu(false); onGenerate("new"); }}>
+                  ⚡ Investigate new angles{uncovered > 0 ? ` (${uncovered})` : ""}
+                  <span className="menu-sub">Propose queries for angles not yet covered — the default.</span>
+                </button>
+                <button onClick={() => { setMenu(false); onGenerate("all"); }}>
+                  ↻ Reassess entire timeline
+                  <span className="menu-sub">Broader pass over all events, their relationships and prior results.</span>
+                </button>
+                <button onClick={() => { setMenu(false); onAutoRun(); }}>
+                  ▶▶ Auto-run
+                  <span className="menu-sub">Generate, execute &amp; evaluate in one pass. Bounded by Settings › Automation.</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+        {onPopOut && (
+          <PopOutButton onClick={onPopOut} title="Open the timeline in its own window" />
+        )}
       </div>
 
       <div className="tl-controls">
@@ -125,6 +169,10 @@ export function Timeline({ events, selectedId, onSelect, onGenerate, onAutoRun, 
           <option value="">All types</option>
           {types.map((t) => <option key={t} value={t}>{t}</option>)}
         </select>
+        <button className={`sm ${keyOnly ? "primary" : ""}`} onClick={() => setKeyOnly(!keyOnly)}
+          title="Show only key events (the case's backbone)">
+          ★ {keyCount}
+        </button>
       </div>
 
       <div className="pane-body" style={{ overflow: "hidden", display: "flex" }}>
@@ -139,7 +187,7 @@ export function Timeline({ events, selectedId, onSelect, onGenerate, onAutoRun, 
           </div>
         ) : (
           <DataTable
-            columns={COLUMNS}
+            columns={columns}
             rows={filtered}
             rowKey={(e) => e.id}
             selectedKey={selectedId}

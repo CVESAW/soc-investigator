@@ -77,7 +77,7 @@ class SplunkAdapter(QueryAdapter):
                                query_language="SPL", index=self.index,
                                body={"search": spl})
 
-    def execute(self, translated, *, max_results):
+    def execute(self, translated, *, max_results, anchor=None):
         form = urllib.parse.urlencode({
             "search": translated.body["search"],
             "exec_mode": "oneshot", "output_mode": "json",

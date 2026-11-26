@@ -8,6 +8,12 @@ The core philosophy is enforced by the architecture, not just the UI:
 
 > **AI suggests. Analyst decides.**
 
+> [!WARNING]
+> **Localhost, single-user tool — no authentication.** The backend holds your
+> SIEM/EDR credentials and will send requests to any connector URL you
+> configure. Run it only on your own machine; never expose it to a network or
+> the internet.
+
 Generate, Execute, and Evaluate are three separate, explicit actions. Query
 results never enter the timeline on their own. Raw evidence is never modified.
 AI-inferred content is stored in different columns from analyst-authored content

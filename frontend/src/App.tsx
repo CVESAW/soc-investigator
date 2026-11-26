@@ -1,30 +1,56 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { api, ApiError } from "./api/client";
 import type { Health, Investigation, Query, TimelineEvent } from "./api/types";
 import type { Connection } from "./api/types";
-import { Badge } from "./components/ui";
+import { Badge, DetachedPanel } from "./components/ui";
 import { Timeline } from "./components/Timeline";
 import { InvestigationPanel } from "./components/InvestigationPanel";
 import { DockPanel, ResultsTabSpec } from "./components/DockPanel";
 import { NewInvestigationModal, PasteEventModal } from "./components/Modals";
 import { Settings } from "./components/Settings";
+import { useInvestigationActions } from "./hooks/useInvestigationActions";
+import { useNotifier } from "./hooks/useNotifier";
+import { usePopouts } from "./hooks/usePopouts";
+import { useSync } from "./hooks/useSync";
+import { routeKey } from "./popout/route";
+import { publish } from "./popout/sync";
+
+const POPUP_BLOCKED =
+  "Your browser blocked the pop-up. Allow pop-ups for this site to detach panels.";
 
 export default function App() {
+  const { notify, guard, toastNode } = useNotifier();
   const [health, setHealth] = useState<Health | null>(null);
   const [investigations, setInvestigations] = useState<Investigation[]>([]);
   const [current, setCurrent] = useState<Investigation | null>(null);
   const [events, setEvents] = useState<TimelineEvent[]>([]);
   const [queries, setQueries] = useState<Query[]>([]);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
   const [showNew, setShowNew] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
   const [showExport, setShowExport] = useState(false);
+  const [showInvMenu, setShowInvMenu] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [connections, setConnections] = useState<Connection[]>([]);
   const [autoOnEvent, setAutoOnEvent] = useState(false);
-  const [busy, setBusy] = useState(false);
+
+  // Read inside callbacks that outlive the render they were created in.
+  const currentIdRef = useRef<string | null>(null);
+
+  // Results tables torn off into their own window, so that closing one docks
+  // its tab again instead of quietly losing it. Keyed by pop-out key.
+  const detached = useRef(new Map<string, ResultsTabSpec & { investigationId: string }>());
+  const popouts = usePopouts(useCallback((key: string) => {
+    const spec = detached.current.get(key);
+    if (!spec) return;                 // timeline / event dock themselves
+    detached.current.delete(key);
+    if (spec.investigationId !== currentIdRef.current) return;
+    setResultTabs((prev) => prev.some((t) => t.executionId === spec.executionId)
+      ? prev
+      : [...prev, { executionId: spec.executionId, title: spec.title }]);
+    setActiveDockTab(`results:${spec.executionId}`);
+  }, []));
 
   const loadAutomationFlag = useCallback(() => {
     api.getAppSettings()
@@ -43,11 +69,17 @@ export default function App() {
   const [activeDockTab, setActiveDockTab] = useState("event");
 
   const openResults = useCallback((executionId: string, queryTitle: string) => {
+    // Already torn off into its own window — raise that window instead of
+    // opening a second copy of the same table here.
+    const key = routeKey({
+      kind: "results", investigationId: current?.id ?? "", executionId, title: queryTitle,
+    });
+    if (popouts.focus(key)) return;
     setResultTabs((prev) => prev.some((t) => t.executionId === executionId)
       ? prev
       : [...prev, { executionId, title: queryTitle }]);
     setActiveDockTab(`results:${executionId}`);
-  }, []);
+  }, [popouts, current]);
 
   const closeResults = useCallback((executionId: string) => {
     setResultTabs((prev) => prev.filter((t) => t.executionId !== executionId));
@@ -57,22 +89,8 @@ export default function App() {
   const selectEvent = useCallback((id: string) => {
     setSelectedEventId(id);
     setActiveDockTab("event");
-  }, []);
-
-  const notify = useCallback((msg: string, error = false) => {
-    setToast({ msg, error });
-    setTimeout(() => setToast(null), error ? 6000 : 3000);
-  }, []);
-
-  const guard = useCallback(async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
-    try {
-      return await fn();
-    } catch (e) {
-      const msg = e instanceof ApiError ? `${e.status}: ${e.message}` : String(e);
-      notify(msg, true);
-      return undefined;
-    }
-  }, [notify]);
+    if (current) publish({ kind: "event-selected", investigationId: current.id, eventId: id });
+  }, [current]);
 
   // ---- initial load ----
   useEffect(() => {
@@ -113,7 +131,71 @@ export default function App() {
     if (inv) setCurrent(inv);
   }, [current, guard]);
 
+  // ---- cross-window fan-out ----
+  // Anything that mutates shared state refreshes locally *and* tells the other
+  // windows, so a promotion made in a popped-out results table lands in this
+  // timeline immediately.
+  const timelineChanged = useCallback(async () => {
+    if (!current) return;
+    await guard(() => refreshTimeline(current.id));
+    publish({ kind: "timeline-changed", investigationId: current.id });
+  }, [current, guard, refreshTimeline]);
+
+  const queriesChanged = useCallback(async () => {
+    await refreshQueries();
+    if (current) publish({ kind: "queries-changed", investigationId: current.id });
+  }, [current, refreshQueries]);
+
+  useSync((msg) => {
+    if (!current) return;
+    if ("investigationId" in msg && msg.investigationId !== current.id) return;
+    if (msg.kind === "timeline-changed") guard(() => refreshTimeline(current.id));
+    else if (msg.kind === "queries-changed") refreshQueries();
+    else if (msg.kind === "event-selected") setSelectedEventId(msg.eventId);
+  });
+
+  // ---- tear-off ----
+  const timelineKey = current ? routeKey({ kind: "timeline", investigationId: current.id }) : null;
+  const eventKey = current
+    ? routeKey({ kind: "event", investigationId: current.id, eventId: "" }) : null;
+  const timelinePoppedOut = !!timelineKey && popouts.isOpen(timelineKey);
+  const eventPoppedOut = !!eventKey && popouts.isOpen(eventKey);
+
+  const popOutTimeline = useCallback(() => {
+    if (!current) return;
+    if (!popouts.open({ kind: "timeline", investigationId: current.id })) notify(POPUP_BLOCKED, true);
+  }, [current, popouts, notify]);
+
+  const popOutEvent = useCallback(() => {
+    if (!current) return;
+    const ok = popouts.open({
+      kind: "event", investigationId: current.id, eventId: selectedEventId || "",
+    });
+    if (!ok) notify(POPUP_BLOCKED, true);
+  }, [current, selectedEventId, popouts, notify]);
+
+  const popOutResults = useCallback((executionId: string, title: string) => {
+    if (!current) return;
+    const ok = popouts.open({
+      kind: "results", investigationId: current.id, executionId, title,
+    });
+    if (!ok) { notify(POPUP_BLOCKED, true); return; }
+    detached.current.set(
+      routeKey({ kind: "results", investigationId: current.id, executionId, title }),
+      { executionId, title, investigationId: current.id },
+    );
+    closeResults(executionId);   // the tab moves to the new window, it isn't copied
+  }, [current, popouts, closeResults, notify]);
+
   // ---- actions ----
+  const { busy, generate, autoRun } = useInvestigationActions({
+    investigationId: current?.id ?? null,
+    notify,
+    guard,
+    onTimelineChanged: timelineChanged,
+    onQueriesChanged: queriesChanged,
+  });
+
   const onCreateInvestigation = async (title: string, desc: string, connectionId: string | null) => {
     const inv = await guard(() => api.createInvestigation(title, desc, connectionId));
     if (inv) {
@@ -130,46 +212,23 @@ export default function App() {
     if (ev) {
       setShowPaste(false);
       await refreshTimeline(current.id);
+      publish({ kind: "timeline-changed", investigationId: current.id });
       selectEvent(ev.id);
       notify(`Event normalized and added: ${ev.activity || ev.event_type || "event"}`);
       if (autoOnEvent) {
         notify("Automation enabled — investigating the new event…");
-        await runAuto("configured");
+        await autoRun("configured");
       }
     }
   };
 
-  const runAuto = async (mode: "full" | "configured") => {
-    if (!current) return;
-    setBusy(true);
-    const r = await guard(() => api.autoRun(current.id, mode));
-    setBusy(false);
-    if (r) {
-      await refreshTimeline(current.id);
-      const bits = [`${r.generated} generated`, `${r.executed} run`,
-        `${r.evaluated} evaluated`];
-      if (r.pivots_accepted) bits.push(`${r.pivots_accepted} pivots`);
-      let msg = `Auto-investigate: ${bits.join(" · ")}.`;
-      if (r.capped) msg += " Query cap reached — run again to continue.";
-      if (r.errors.length) msg += ` ${r.errors.length} step(s) errored.`;
-      notify(msg, r.errors.length > 0);
-    }
-  };
+  const onGenerate = generate;
 
-  const onGenerate = async (scope: "new" | "all") => {
+  const toggleKeyEvent = useCallback(async (ev: TimelineEvent) => {
     if (!current) return;
-    setBusy(true);
-    const r = await guard(() => api.generate(current.id, scope));
-    setBusy(false);
-    if (r) {
-      await refreshQueries();
-      notify(r.count
-        ? `Generated ${r.count} ${scope === "new" ? "new-event" : "reassessment"} quer${r.count === 1 ? "y" : "ies"}. Approve or reject each one.`
-        : scope === "new"
-          ? "No new angles — every event is already covered. Try 'All Events'."
-          : "No queries produced.");
-    }
-  };
+    const r = await guard(() => api.setKeyEvent(current.id, ev.id, !ev.is_key));
+    if (r) await timelineChanged();
+  }, [current, guard, timelineChanged]);
 
   const onDraftQuery = async (title: string): Promise<string | undefined> => {
     if (!current) return undefined;
@@ -195,7 +254,7 @@ export default function App() {
     if (!current) return false;
     const q = await guard(() => api.createQuery(current.id, body));
     if (q) {
-      await refreshQueries();
+      await queriesChanged();
       notify(`Custom query added: "${q.title}". Run it when ready.`);
       return true;
     }
@@ -214,6 +273,8 @@ export default function App() {
       notify(msg, true);
       return;
     }
+    // Any window still showing this investigation has nothing left to show.
+    publish({ kind: "investigation-deleted", investigationId: deletedId });
     const remaining = investigations.filter((i) => i.id !== deletedId);
     setInvestigations(remaining);
     setSelectedEventId(null);
@@ -228,6 +289,8 @@ export default function App() {
     }
     notify("Investigation deleted.");
   };
+
+  currentIdRef.current = current?.id ?? null;
 
   const selectedEvent = events.find((e) => e.id === selectedEventId) || null;
 
@@ -244,15 +307,33 @@ export default function App() {
             <option key={i.id} value={i.id}>{i.title}</option>
           ))}
         </select>
+        <div className="menu-wrap">
+          <button
+            className="ghost"
+            disabled={!current}
+            title="Investigation actions"
+            onClick={() => setShowInvMenu(!showInvMenu)}
+          >
+            ⋯
+          </button>
+          {showInvMenu && current && (
+            <>
+              <div className="menu-overlay" onClick={() => setShowInvMenu(false)} />
+              <div className="menu">
+                <button
+                  className="danger-ghost"
+                  onClick={() => { setShowInvMenu(false); onDeleteInvestigation(); }}
+                >
+                  🗑 Delete investigation
+                  <span className="menu-sub">
+                    Removes this investigation and all its events, queries and results.
+                  </span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
         <button onClick={() => setShowNew(true)}>+ New</button>
-        <button
-          className="ghost"
-          disabled={!current}
-          title="Delete this investigation and all its data"
-          onClick={onDeleteInvestigation}
-        >
-          🗑
-        </button>
         <button className="primary" disabled={!current} onClick={() => setShowPaste(true)}>
           Paste Event
         </button>
@@ -328,23 +409,36 @@ export default function App() {
             <Panel defaultSize={62} minSize={30}>
               <PanelGroup direction="horizontal" autoSaveId="soc-panes">
                 <Panel defaultSize={58} minSize={30}>
-                  <Timeline
-                    events={events}
-                    selectedId={selectedEventId}
-                    onSelect={selectEvent}
-                    onGenerate={onGenerate}
-                    onAutoRun={() => runAuto("full")}
-                    busy={busy}
-                    uncovered={current.counts.uncovered_intents || 0}
-                  />
+                  {timelinePoppedOut ? (
+                    <div className="pane">
+                      <DetachedPanel
+                        label="The main timeline"
+                        onBringBack={() => timelineKey && popouts.bringBack(timelineKey)}
+                      />
+                    </div>
+                  ) : (
+                    <Timeline
+                      events={events}
+                      selectedId={selectedEventId}
+                      onSelect={selectEvent}
+                      onGenerate={onGenerate}
+                      onAutoRun={() => autoRun("full")}
+                      busy={busy}
+                      uncovered={current.counts.uncovered_intents || 0}
+                      onPopOut={popOutTimeline}
+                      onToggleKey={toggleKeyEvent}
+                    />
+                  )}
                 </Panel>
                 <PanelResizeHandle className="resize-handle" />
                 <Panel defaultSize={42} minSize={24}>
                   <InvestigationPanel
                     investigationId={current.id}
+                    investigation={current}
                     queries={queries}
                     events={events}
-                    onQueriesChanged={refreshQueries}
+                    onOpenDockTab={setActiveDockTab}
+                    onQueriesChanged={queriesChanged}
                     onOpenResults={openResults}
                     onCreateQuery={onCreateQuery}
                     onDraftQuery={onDraftQuery}
@@ -361,11 +455,17 @@ export default function App() {
                 onActivate={setActiveDockTab}
                 resultTabs={resultTabs}
                 onCloseResults={closeResults}
+                onPopOutResults={popOutResults}
+                onPopOutEvent={popOutEvent}
+                eventPoppedOut={eventPoppedOut}
+                onBringBackEvent={() => eventKey && popouts.bringBack(eventKey)}
                 investigationId={current.id}
+                investigation={current}
                 selectedEvent={selectedEvent}
                 queries={queries}
-                onNoteSaved={() => refreshTimeline(current.id)}
-                onTimelineChanged={() => refreshTimeline(current.id)}
+                onNoteSaved={timelineChanged}
+                onTimelineChanged={timelineChanged}
+                onQueriesChanged={queriesChanged}
                 notify={notify}
                 guard={guard}
               />
@@ -392,9 +492,7 @@ export default function App() {
       {showPaste && (
         <PasteEventModal onClose={() => setShowPaste(false)} onPaste={onPaste} />
       )}
-      {toast && (
-        <div className={`toast ${toast.error ? "error" : ""}`}>{toast.msg}</div>
-      )}
+      {toastNode}
     </div>
   );
 }

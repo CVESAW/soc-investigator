@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from .models import (EventCoverage, Evaluation, Investigation,
-                    InvestigationQuery, QueryExecution, QueryResult,
-                    SuggestedPivot, TimelineEvent)
+from .models import (ContainmentAction, EventCoverage, Evaluation,
+                    Investigation, InvestigationQuery, InvestigationQuestion,
+                    QueryExecution, QueryResult, SuggestedPivot, TimelineEvent)
+from .services.engine import ARTIFACT_FIELDS
 
 
 def _iso(dt):
@@ -19,6 +20,14 @@ def investigation(inv: Investigation, *, counts: dict | None = None) -> dict:
         "title": inv.title,
         "description": inv.description,
         "status": inv.status,
+        "hypothesis": inv.hypothesis or "",
+        "disposition": inv.disposition or "undetermined",
+        "severity": inv.severity or "unknown",
+        "confidence": inv.confidence,
+        "root_cause": inv.root_cause or "",
+        "first_malicious_at": _iso(inv.first_malicious_at),
+        "last_malicious_at": _iso(inv.last_malicious_at),
+        "closed_at": _iso(inv.closed_at),
         "connection_id": inv.connection_id,
         "created_at": _iso(inv.created_at),
         "updated_at": _iso(inv.updated_at),
@@ -57,6 +66,8 @@ def timeline_event(e: TimelineEvent, *, include_raw: bool = False) -> dict:
         "file_path": e.file_path,
         "file_hash_sha256": e.file_hash_sha256,
         "network": e.network,
+        **{f: getattr(e, f) for f in ARTIFACT_FIELDS},
+        "is_key": bool(e.is_key),
         "extra": e.extra,
         # trust-separated layers (Part 16/17)
         "analyst_notes": e.analyst_notes,
@@ -79,7 +90,7 @@ def timeline_event(e: TimelineEvent, *, include_raw: bool = False) -> dict:
 
 
 def query(db: Session, q: InvestigationQuery, *, latest_only: bool = True) -> dict:
-    executions = sorted(q.executions, key=lambda x: x.started_at)
+    executions = sorted(q.executions, key=lambda x: x.started_at.replace(tzinfo=None))
     source_event_ids = [se.event_id for se in q.source_events]
     data = {
         "id": q.id,
@@ -100,6 +111,12 @@ def query(db: Session, q: InvestigationQuery, *, latest_only: bool = True) -> di
                        "end": _iso(q.time_range_end)},
         "source_event_ids": source_event_ids,
         "source_pivot_id": q.source_pivot_id,
+        "fingerprint": q.fingerprint,
+        "priority": q.priority or 0.0,
+        "priority_reasons": q.priority_reasons or [],
+        "question_key": q.question_key,
+        "duplicate_count": q.duplicate_count or 0,
+        "anchor_at": _iso(q.anchor_at),
         "created_at": _iso(q.created_at),
         "executions": [execution_brief(e) for e in executions],
     }
@@ -107,7 +124,17 @@ def query(db: Session, q: InvestigationQuery, *, latest_only: bool = True) -> di
 
 
 def execution_brief(e: QueryExecution) -> dict:
+    from .services.query_engine import _completeness, completeness_note
+    if not e.completeness and e.status in ("complete", "failed"):
+        # rows from before completeness was recorded
+        e.completeness = "failed" if e.status == "failed" else _completeness(
+            e.total_hits, e.stored_results, e.partial, e.total_is_exact)
     return {
+        "completeness": e.completeness,
+        "completeness_note": completeness_note(e),
+        "anchor_at": _iso(e.anchor_at),
+        "window_start": _iso(e.window_start),
+        "window_end": _iso(e.window_end),
         "id": e.id,
         "query_id": e.query_id,
         "status": e.status,
@@ -155,16 +182,33 @@ def evaluation(ev: Evaluation) -> dict:
         "summary": ev.summary,
         "relevance": ev.relevance,
         "relevance_explanation": ev.relevance_explanation,
-        "key_findings": ev.key_findings,
-        "recommended_evidence": ev.recommended_evidence,
+        "key_findings": ev.key_findings or [],
+        "recommended_evidence": _evidence(ev, results),
+        "via": ev.via or (ev.evaluated_by or "").split(" ")[0],
+        "fallback_reason": ev.fallback_reason,
         "verdict_counts": counts,
         "suggested_pivots": [pivot(p) for p in
                              sorted(ev.pivots, key=lambda x: x.label)],
     }
 
 
+def _evidence(ev: Evaluation, results) -> list[dict]:
+    by_id = {r.id: r for r in results}
+    out = []
+    for item in ev.recommended_evidence or []:
+        r = by_id.get(item.get("result_id"))
+        out.append({**item,
+                    "timestamp": _iso(r.timestamp) if r else None,
+                    "activity": (r.summary or {}).get("activity") if r else None,
+                    "added_event_id": r.added_event_id if r else None})
+    return out
+
+
 def pivot(p: SuggestedPivot) -> dict:
+    src = p.evaluation.execution.query if p.evaluation and p.evaluation.execution else None
     return {
+        "source_query_id": src.id if src else None,
+        "source_query_title": src.title if src else None,
         "id": p.id,
         "evaluation_id": p.evaluation_id,
         "label": p.label,
@@ -176,4 +220,24 @@ def pivot(p: SuggestedPivot) -> dict:
                        "end": _iso(p.time_range_end)},
         "status": p.status,
         "accepted_query_id": p.accepted_query_id,
+    }
+
+
+def question(q: InvestigationQuestion, counts: dict | None = None) -> dict:
+    return {
+        "id": q.id, "investigation_id": q.investigation_id, "key": q.key,
+        "text": q.text, "status": q.status, "answer": q.answer or "",
+        "evidence_event_ids": q.evidence_event_ids or [], "sort": q.sort,
+        "builtin": bool(q.builtin),
+        "query_counts": (counts or {}).get(q.key, {"total": 0, "executed": 0,
+                                                   "ready": 0}),
+    }
+
+
+def action(a: ContainmentAction) -> dict:
+    return {
+        "id": a.id, "investigation_id": a.investigation_id, "kind": a.kind,
+        "target": a.target, "status": a.status, "owner": a.owner or "",
+        "notes": a.notes or "", "created_at": _iso(a.created_at),
+        "updated_at": _iso(a.updated_at),
     }

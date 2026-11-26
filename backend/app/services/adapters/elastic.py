@@ -34,6 +34,39 @@ def _iso(dt) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+def _prefer_ipv4(url: str) -> str:
+    """'localhost' resolves to ::1 first on Windows; Elasticsearch in Docker
+    listens on IPv4 only, so every request paid a ~2s IPv6 connect timeout
+    before falling back. Talk to 127.0.0.1 directly."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.hostname == "localhost":
+        netloc = parts.netloc.replace("localhost", "127.0.0.1", 1)
+        return urllib.parse.urlunsplit(parts._replace(netloc=netloc))
+    return url
+
+
+# Facet fields: contract key -> ECS field. Counted by the SIEM over ALL hits,
+# so the analyst sees the true distribution even when rows are truncated.
+_FACET_FIELDS = {
+    "host": "host.name", "user": "user.name", "process": "process.name",
+    "parent_process": "process.parent.name", "event_action": "event.action",
+    "destination_ip": "destination.ip", "source_ip": "source.ip",
+    "dns_question": "dns.question.name", "registry_path": "registry.path",
+}
+_FACET_SIZE = 10
+
+
+def _facets(aggs: dict | None) -> dict | None:
+    if not aggs:
+        return None
+    out = {}
+    for key, agg in aggs.items():
+        buckets = (agg or {}).get("buckets") or []
+        out[key] = [{"value": str(b.get("key_as_string", b.get("key"))),
+                     "count": int(b.get("doc_count", 0))} for b in buckets]
+    return out
+
+
 @register_platform
 class ElasticAdapter(QueryAdapter):
     platform = "elastic"
@@ -43,7 +76,8 @@ class ElasticAdapter(QueryAdapter):
     def __init__(self, config: dict | None = None, secret: dict | None = None):
         super().__init__(config, secret)
         c, s = self.config, self.secret
-        self.base_url = (c.get("url") or settings.elastic_url).rstrip("/")
+        self.base_url = _prefer_ipv4(
+            (c.get("url") or settings.elastic_url).rstrip("/"))
         self.index = c.get("index_pattern") or settings.elastic_index_pattern
         api_key = s.get("api_key") or settings.elastic_api_key
         if api_key:
@@ -112,44 +146,95 @@ class ElasticAdapter(QueryAdapter):
     # execution
     # ------------------------------------------------------------------
 
-    def execute(self, translated: TranslatedQuery, *,
-                max_results: int) -> AdapterExecutionResult:
+    def execute(self, translated: TranslatedQuery, *, max_results: int,
+                anchor=None) -> AdapterExecutionResult:
+        """Run the query, bounded. When there are more hits than can be
+        stored and an anchor time is given, the stored rows are the ones
+        NEAREST the anchor (half before, half after) instead of the oldest --
+        otherwise on a busy host the event being investigated is never
+        fetched. Facet counts over all hits come back with the first page."""
         started = time.time()
-        page_size = min(500, max_results)
-        body = json.loads(json.dumps(translated.body))   # defensive copy
-        body["size"] = page_size
+        state = {"partial": False, "warnings": [], "total": 0, "exact": True}
 
-        records: list[AdapterResultRecord] = []
-        total_hits = 0
-        total_exact = True
-        partial = False
-        warnings: list[str] = []
-        search_after = None
+        base = json.loads(json.dumps(translated.body))   # defensive copy
+        base["size"] = min(500, max_results)    # first page doubles as page 1
+        first_body = dict(base)
+        first_body["aggs"] = {k: {"terms": {"field": f, "size": _FACET_SIZE}}
+                              for k, f in _FACET_FIELDS.items()}
+        try:
+            first = self._page(translated.index, first_body, state, record_total=True)
+        except AdapterError:
+            # an index without one of the facet fields mapped as keyword
+            first = self._page(translated.index, base, state, record_total=True)
+        facets = _facets(first.get("aggregations"))
 
-        while len(records) < max_results:
-            if search_after is not None:
-                body["search_after"] = search_after
-            resp = self._request(
-                "POST", f"/{urllib.parse.quote(translated.index, safe='*,-_')}/_search",
-                body)
-            if resp.get("timed_out"):
-                partial = True
-                warnings.append("Query timed out on the backend; results are "
-                                "partial.")
-            shards = resp.get("_shards", {})
-            if shards.get("failed"):
-                partial = True
-                warnings.append(f"{shards['failed']} shard(s) failed; results "
-                                f"are partial.")
+        if anchor is not None and state["total"] > max_results:
+            records = self._anchored(translated.index, base, anchor,
+                                     max_results, state)
+            strategy = "anchored"
+        else:
+            records = self._collect(translated.index, base, "asc", max_results,
+                                    state, first_resp=first)
+            strategy = "oldest-first" if state["total"] > max_results else "all"
+
+        took_ms = int((time.time() - started) * 1000)
+        return AdapterExecutionResult(
+            records=records,
+            total_hits=state["total"],
+            total_is_exact=state["exact"],
+            took_ms=took_ms,
+            partial=state["partial"],
+            warnings=state["warnings"],
+            facets=facets,
+            strategy=strategy,
+        )
+
+    def _page(self, index: str, body: dict, state: dict, *,
+              record_total: bool = False) -> dict:
+        resp = self._request(
+            "POST", f"/{urllib.parse.quote(index, safe='*,-_')}/_search", body)
+        if resp.get("timed_out"):
+            state["partial"] = True
+            state["warnings"].append("Query timed out on the backend; results "
+                                     "are partial.")
+        shards = resp.get("_shards", {})
+        if shards.get("failed"):
+            state["partial"] = True
+            state["warnings"].append(f"{shards['failed']} shard(s) failed; "
+                                     f"results are partial.")
+        if record_total:
             total = resp.get("hits", {}).get("total", {})
-            total_hits = int(total.get("value", 0))
-            total_exact = total.get("relation", "eq") == "eq"
+            state["total"] = int(total.get("value", 0))
+            state["exact"] = total.get("relation", "eq") == "eq"
+        return resp
 
+    def _collect(self, index: str, base: dict, direction: str, limit: int,
+                 state: dict, *, extra_filter: dict | None = None,
+                 first_resp: dict | None = None) -> list[AdapterResultRecord]:
+        """Page through hits in one sort direction until `limit` records."""
+        records: list[AdapterResultRecord] = []
+        if limit <= 0:
+            return records
+        page_size = min(500, limit)
+        body = json.loads(json.dumps(base))
+        body["size"] = page_size
+        body["sort"] = [{"@timestamp": direction}, {"event.id": direction}]
+        if extra_filter:
+            body["query"]["bool"]["filter"].append(extra_filter)
+        resp = first_resp if (first_resp is not None and direction == "asc"
+                              and not extra_filter
+                              and base.get("size") == page_size) else None
+        search_after = None
+        while len(records) < limit:
+            if resp is None:
+                if search_after is not None:
+                    body["search_after"] = search_after
+                resp = self._page(index, body, state)
             hits = resp.get("hits", {}).get("hits", [])
             if not hits:
                 break
             for hit in hits:
-                if len(records) >= max_results:
+                if len(records) >= limit:
                     break
                 event = normalize_es_hit(hit)
                 records.append(AdapterResultRecord(
@@ -160,18 +245,24 @@ class ElasticAdapter(QueryAdapter):
             if len(hits) < page_size:
                 break
             search_after = hits[-1].get("sort")
+            resp = None
             if search_after is None:
                 break
+        return records
 
-        took_ms = int((time.time() - started) * 1000)
-        return AdapterExecutionResult(
-            records=records,
-            total_hits=total_hits,
-            total_is_exact=total_exact,
-            took_ms=took_ms,
-            partial=partial,
-            warnings=warnings,
-        )
+    def _anchored(self, index: str, base: dict, anchor, limit: int,
+                  state: dict) -> list[AdapterResultRecord]:
+        at = _iso(anchor)
+        half = limit // 2
+        before = self._collect(index, base, "desc", half, state,
+                               extra_filter={"range": {"@timestamp": {"lte": at}}})
+        after = self._collect(index, base, "asc", limit - len(before), state,
+                              extra_filter={"range": {"@timestamp": {"gt": at}}})
+        if len(before) + len(after) < limit and len(before) == half:
+            # little after the anchor: spend the rest of the budget before it
+            before = self._collect(index, base, "desc", limit - len(after), state,
+                                   extra_filter={"range": {"@timestamp": {"lte": at}}})
+        return list(reversed(before)) + after
 
     def health(self) -> dict:
         try:
@@ -518,6 +609,96 @@ def _file_created_by_user(p):
     ], "should": _FILE_CREATED_SHOULD}
 
 
+# ---- session linkage + persistence ----
+
+def _session_by_logon_id(p):
+    if not (p.get("host") and p.get("logon_id")):
+        return None
+    return {"filter": [
+        {"term": {"host.name": p["host"]}},
+        {"term": {"winlog.logon.id": str(p["logon_id"]).lower()}},
+    ]}
+
+
+def _ci(field: str, pattern: str) -> dict:
+    """Case-insensitive wildcard. Backslash is the wildcard escape character,
+    so literal path separators in the pattern are doubled here."""
+    return {"wildcard": {field: {"value": pattern.replace("\\", "\\\\"),
+                                 "case_insensitive": True}}}
+
+
+def _services_on_host(p):
+    if not p.get("host"):
+        return None
+    return {"filter": [{"term": {"host.name": p["host"]}}],
+            "should": [
+                {"term": {"event.action": "service-installed"}},
+                {"bool": {"filter": [
+                    {"term": {"event.dataset": "windows.system"}},
+                    {"term": {"event.code": "7045"}}]}},
+                _ci("registry.path", "*\\services\\*\\imagepath"),
+                {"term": {"process.name": "sc.exe"}},
+            ]}
+
+
+def _scheduled_tasks_on_host(p):
+    if not p.get("host"):
+        return None
+    return {"filter": [{"term": {"host.name": p["host"]}}],
+            "should": [
+                {"terms": {"event.action": ["scheduled-task-created",
+                                            "scheduled-task-updated"]}},
+                {"term": {"process.name": "schtasks.exe"}},
+                _ci("file.path", "*\\system32\\tasks\\*"),
+                _ci("registry.path", "*\\schedule\\taskcache\\tree\\*"),
+            ]}
+
+
+_AUTORUN_PATTERNS = [
+    "*\\currentversion\\run*", "*\\currentversion\\winlogon\\*",
+    "*\\image file execution options\\*", "*\\explorer\\shell folders*",
+    "*\\currentversion\\policies\\explorer\\run*",
+    "*\\environment\\userinitmprlogonscript",
+]
+
+
+def _autorun_registry_on_host(p):
+    if not p.get("host"):
+        return None
+    return {"filter": [{"term": {"host.name": p["host"]}}],
+            "should": [_ci("registry.path", pat) for pat in _AUTORUN_PATTERNS] + [
+                _ci("file.path", "*\\start menu\\programs\\startup\\*"),
+            ],
+            "must_not": [{"term": {"event.action": "registry-key-created-or-deleted"}}]}
+
+
+def _wmi_on_host(p):
+    if not p.get("host"):
+        return None
+    return {"filter": [{"term": {"host.name": p["host"]}}],
+            "should": [
+                {"terms": {"event.action": ["wmi-filter-registered",
+                                            "wmi-consumer-registered",
+                                            "wmi-binding-registered"]}},
+                {"bool": {"filter": [
+                    {"term": {"event.dataset": "windows.wmi_activity"}},
+                    {"terms": {"event.code": ["5860", "5861"]}}]}},
+                {"term": {"process.name": "scrcons.exe"}},
+            ]}
+
+
+_ACCOUNT_ACTIONS = ["user-account-created", "user-account-enabled",
+                    "password-reset-attempted", "user-added-to-local-group",
+                    "user-added-to-global-group"]
+
+
+def _accounts_created_on_host(p):
+    if not p.get("host"):
+        return None
+    return {"filter": [{"term": {"host.name": p["host"]}},
+                       {"terms": {"event.action": _ACCOUNT_ACTIONS}}]}
+
+
 def _custom_query_string(p):
     """Analyst-authored plaintext query (Lucene query string syntax).
     The mandatory time bound and result caps from translate() still apply."""
@@ -560,6 +741,12 @@ _INTENT_BUILDERS = {
     "process.executions_by_user": _executions_by_user,
     "network.events_involving_ip": _events_involving_ip,
     "network.dns_lookups_domain": _dns_lookups_domain,
+    "auth.session_by_logon_id": _session_by_logon_id,
+    "persistence.services_on_host": _services_on_host,
+    "persistence.scheduled_tasks_on_host": _scheduled_tasks_on_host,
+    "persistence.autorun_registry_on_host": _autorun_registry_on_host,
+    "persistence.wmi_on_host": _wmi_on_host,
+    "persistence.accounts_created_on_host": _accounts_created_on_host,
     "custom.query_string": _custom_query_string,
 }
 

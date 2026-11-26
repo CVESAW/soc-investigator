@@ -9,8 +9,9 @@ from sqlalchemy.orm import Session
 
 from .. import serializers
 from ..db import get_db
-from ..models import (AnalystNote, EventCoverage, Investigation,
-                     InvestigationQuery, ProvenanceLink, TimelineEvent)
+from ..models import (AnalystNote, Evaluation, EventCoverage, Investigation,
+                     InvestigationQuery, InvestigationQuestion, ProvenanceLink,
+                     QueryExecution, SuggestedPivot, TimelineEvent)
 from ..schemas.api import (AddResultsRequest, CreateInvestigationRequest,
                           NoteRequest, PasteEventRequest, TagRequest)
 from ..services import engine, export, provenance
@@ -29,8 +30,23 @@ def _counts(db: Session, inv_id: str) -> dict:
                  .filter(TimelineEvent.investigation_id == inv_id,
                          EventCoverage.query_id.is_(None))
                  .scalar())
+    ready = db.query(func.count(InvestigationQuery.id)).filter(
+        InvestigationQuery.investigation_id == inv_id,
+        InvestigationQuery.status == "ready").scalar()
+    pending_pivots = (db.query(func.count(SuggestedPivot.id))
+                      .join(Evaluation, Evaluation.id == SuggestedPivot.evaluation_id)
+                      .join(QueryExecution,
+                            QueryExecution.id == Evaluation.execution_id)
+                      .join(InvestigationQuery,
+                            InvestigationQuery.id == QueryExecution.query_id)
+                      .filter(InvestigationQuery.investigation_id == inv_id,
+                              SuggestedPivot.status == "suggested").scalar())
+    open_questions = db.query(func.count(InvestigationQuestion.id)).filter(
+        InvestigationQuestion.investigation_id == inv_id,
+        InvestigationQuestion.status.in_(("unknown", "partial"))).scalar()
     return {"events": events, "queries": queries,
-            "uncovered_intents": uncovered}
+            "uncovered_intents": uncovered, "ready_queries": ready,
+            "pending_pivots": pending_pivots, "open_questions": open_questions}
 
 
 @router.get("")

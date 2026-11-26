@@ -38,6 +38,12 @@ class EngineError(RuntimeError):
     """Analyst-safe engine error."""
 
 
+# Typed artifact fields shared by CanonicalEvent and TimelineEvent.
+ARTIFACT_FIELDS = ("logon_type", "logon_id", "target_process", "granted_access",
+                   "registry_path", "registry_value", "service_name",
+                   "task_name", "script_block_text", "pipe_name")
+
+
 # ---------------------------------------------------------------------------
 # investigations
 # ---------------------------------------------------------------------------
@@ -48,6 +54,9 @@ def create_investigation(db: Session, title: str, description: str = "",
                         description=description.strip(),
                         connection_id=connection_id)
     db.add(inv)
+    db.flush()
+    from . import casework
+    casework.seed_questions(db, inv.id)
     db.commit()
     return inv
 
@@ -67,9 +76,24 @@ def add_pasted_event(db: Session, inv_id: str, raw_text: str) -> TimelineEvent:
     """Normalize a pasted raw JSON event and add it to the timeline."""
     get_investigation(db, inv_id)
     canonical, _fmt = normalize_raw(raw_text)
+    existing = _event_for_source(db, inv_id, canonical.original_event_reference)
+    if existing is not None:
+        return existing                  # same source document already on it
     event = _persist_event(db, inv_id, canonical, source_kind="pasted")
     db.commit()
     return event
+
+
+def _event_for_source(db: Session, inv_id: str, ref: str | None
+                      ) -> TimelineEvent | None:
+    """The timeline event already holding this source document, if any. One
+    source document is one timeline row however many queries return it."""
+    if not ref:
+        return None
+    return (db.query(TimelineEvent)
+            .filter(TimelineEvent.investigation_id == inv_id,
+                    TimelineEvent.original_event_reference == ref)
+            .order_by(TimelineEvent.created_at).first())
 
 
 def add_result_to_timeline(db: Session, inv_id: str, result_id: str
@@ -89,18 +113,29 @@ def add_result_to_timeline(db: Session, inv_id: str, result_id: str
         if existing:
             return existing
 
-    # Re-normalize the preserved raw content so the canonical form is identical
-    # to what a paste of the same event would produce.
-    try:
-        canonical, _ = normalize_raw(result.raw_content)
-    except Exception:
-        canonical = CanonicalEvent(
-            timestamp=result.timestamp or utcnow(),
-            raw_content=result.raw_content, raw_content_format="json",
-            **{k: result.summary.get(k) for k in ("host", "user", "event_type",
-                                                   "event_action", "process",
-                                                   "source_ip", "destination_ip")
-               if result.summary.get(k)})
+    # The same source document may already be on the timeline via another
+    # query: link this result to that row instead of adding a duplicate.
+    existing = _event_for_source(db, inv_id, result.source_ref)
+    if existing is not None:
+        result.added_event_id = existing.id
+        provenance.record(db, inv_id, "execution", execution.id, "selected",
+                          "event", existing.id)
+        db.commit()
+        return existing
+
+    # Promote exactly the normalized row the analyst reviewed. Re-normalizing
+    # raw_content is only a fallback for rows stored before canonical existed:
+    # for SIEM results raw_content is the flat source record, which normalizes
+    # differently from the ECS document the result row was built from.
+    canonical = None
+    if result.canonical:
+        try:
+            canonical = CanonicalEvent.model_validate(
+                {**result.canonical, "raw_content": result.raw_content})
+        except Exception:
+            canonical = None
+    if canonical is None:
+        canonical = _legacy_canonical(result)
     canonical.original_event_reference = result.source_ref
 
     event = _persist_event(db, inv_id, canonical, source_kind="query_result",
@@ -113,6 +148,20 @@ def add_result_to_timeline(db: Session, inv_id: str, result_id: str
                       "event", event.id)
     db.commit()
     return event
+
+
+def _legacy_canonical(result: QueryResult) -> CanonicalEvent:
+    try:
+        canonical, _ = normalize_raw(result.raw_content)
+        return canonical
+    except Exception:
+        return CanonicalEvent(
+            timestamp=result.timestamp or utcnow(),
+            raw_content=result.raw_content, raw_content_format="json",
+            **{k: result.summary.get(k) for k in ("host", "user", "event_type",
+                                                   "event_action", "process",
+                                                   "source_ip", "destination_ip")
+               if result.summary.get(k)})
 
 
 def _persist_event(db: Session, inv_id: str, canonical: CanonicalEvent, *,
@@ -149,6 +198,7 @@ def _persist_event(db: Session, inv_id: str, canonical: CanonicalEvent, *,
         file_hash_sha256=fh.sha256 if fh else None,
         network=net,
         outcome=canonical.outcome,
+        **{f: getattr(canonical, f) for f in ARTIFACT_FIELDS},
         extra=canonical.extra or None,
         raw_content=canonical.raw_content,       # ground truth -- never updated
         raw_content_format=canonical.raw_content_format,
@@ -217,6 +267,7 @@ def _canonical_from_event(event: TimelineEvent) -> CanonicalEvent:
         destination_port=event.destination_port, network=net,
         file_name=event.file_name, file_path=event.file_path, file_hash=fh,
         source_system=event.source_system,
+        **{f: getattr(event, f, None) for f in ARTIFACT_FIELDS},
         raw_content=event.raw_content,
         raw_content_format=event.raw_content_format,
         extra=event.extra or {},

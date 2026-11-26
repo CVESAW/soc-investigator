@@ -17,3 +17,6 @@ frontend/.vite/
 # elastic (its own .gitignore covers data/ and .env too)
 infrastructure/elastic/.env
 infrastructure/elastic/data/*.zip
+
+# local Claude settings
+.claude/settings.local.json

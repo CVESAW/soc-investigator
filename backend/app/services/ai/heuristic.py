@@ -12,11 +12,10 @@ Evaluation applies transparent rules over the normalized result summaries.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections import Counter
-from datetime import timedelta
 
-from ...config import settings
 from ...schemas.ai import (EntityRef, EvaluationOutput, GeneratedQueryPlan,
                           KeyFinding, PivotSuggestion, QueryGenerationOutput,
                           RecommendedEvidence, ResultReview, ResultReviewOutput)
@@ -25,16 +24,15 @@ from ...schemas.intents import QueryIntent, TimeWindow
 from .. import templates
 from .provider import AIProvider, EvaluationContext, EventForAI, ResultForAI
 
-# Non-routable / placeholder addresses we never treat as pivotable indicators.
-_PRIVATE_PREFIXES = ("10.", "172.16.", "172.17.", "172.18.", "172.19.",
-                     "172.2", "172.30.", "172.31.", "192.168.", "127.",
-                     "169.254.", "fe80", "::1")
-
-
 def _is_external_ip(ip: str | None) -> bool:
+    """Globally routable address. Private, loopback, link-local, multicast
+    and reserved ranges are internal (string prefixes got 172.2x wrong)."""
     if not ip:
         return False
-    return not ip.startswith(_PRIVATE_PREFIXES)
+    try:
+        return ipaddress.ip_address(str(ip).strip()).is_global
+    except ValueError:
+        return False
 
 
 class HeuristicProvider(AIProvider):
@@ -44,8 +42,8 @@ class HeuristicProvider(AIProvider):
     # query generation
     # ------------------------------------------------------------------
 
-    def generate_queries(self, events: list[EventForAI], *,
-                         scope: str) -> QueryGenerationOutput:
+    def generate_queries(self, events: list[EventForAI], *, scope: str,
+                         case_brief: str = "") -> QueryGenerationOutput:
         plans: list[GeneratedQueryPlan] = []
         seen: set[tuple[str, str]] = set()   # (intent_key, sorted params) dedupe
 
@@ -84,14 +82,29 @@ class HeuristicProvider(AIProvider):
     # ------------------------------------------------------------------
 
     def evaluate_results(self, ctx: EvaluationContext) -> EvaluationOutput:
+        if ctx.total_hits == 0 and ctx.completeness in ("partial", "failed"):
+            return EvaluationOutput(
+                summary=(f"The query '{ctx.query_title}' returned nothing, but "
+                         f"the search was {ctx.completeness}: this is NOT "
+                         f"evidence that the activity did not happen."),
+                relevance="low",
+                relevance_explanation=(
+                    ctx.completeness_note or "The backend did not complete the "
+                    "search. Re-run it before drawing any conclusion."),
+                key_findings=[KeyFinding(kind="pattern", value="incomplete search",
+                                         detail=ctx.completeness_note)],
+                recommended_evidence=[],
+                suggested_pivots=[],
+            )
         if ctx.total_hits == 0:
             return EvaluationOutput(
                 summary=f"The query '{ctx.query_title}' returned no results.",
                 relevance="low",
                 relevance_explanation=(
-                    "No events matched. Either the activity did not occur in the "
-                    "searched window, or the entity is not present in this data "
-                    "source. Consider widening the time range."),
+                    "No events matched a complete search. Either the activity "
+                    "did not occur in the searched window, or the entity is not "
+                    "present in this data source. Consider widening the time "
+                    "range."),
                 key_findings=[],
                 recommended_evidence=[],
                 suggested_pivots=[],
@@ -166,6 +179,11 @@ class HeuristicProvider(AIProvider):
         pivots = self._pivots(ctx, users, hosts, ext_ips, hashes, events)
 
         summary = self._summary(ctx, users, hosts, ext_ips, failures)
+        if ctx.completeness == "truncated":
+            summary += f" {ctx.completeness_note}"
+        elif ctx.completeness == "partial":
+            summary += (" The search was partial (timeout or shard failure); "
+                        "rows may be missing.")
         if ctx.results:
             if not new:
                 summary += (" All returned results are already represented on "
@@ -206,16 +224,24 @@ class HeuristicProvider(AIProvider):
 
     def _assess_relevance(self, ctx, *, failures, ext_ips, distinct_hosts,
                           distinct_users):
-        # Strong signals of investigative value.
-        if ext_ips and (failures or distinct_hosts > 1):
+        # Strong signals of investigative value. An external address alone is
+        # common (updates, telemetry): it needs a second signal to rate high.
+        suspicious = sum(1 for r in ctx.results
+                         if _suspicious_cmdline(r.summary or {}))
+        if ext_ips and (failures or distinct_hosts > 1 or suspicious):
             return "high", (
-                "External source addresses combined with failures or spread "
-                "across multiple hosts is a strong indicator of malicious "
-                "activity rather than benign administration.")
+                "External addresses combined with failures, encoded/download "
+                "command lines, or spread across hosts is a strong indicator "
+                "of malicious activity rather than benign administration.")
+        if suspicious:
+            return "high", (
+                f"{suspicious} result(s) carry encoded, hidden or download-"
+                "cradle command lines typical of attacker tooling.")
         if ext_ips:
-            return "high", (
-                "Activity involves one or more non-RFC1918 addresses, which is "
-                "unusual for internal telemetry and warrants review.")
+            return "medium", (
+                "Activity involves one or more globally routable addresses. "
+                "On its own that is common (updates, telemetry); review the "
+                "processes making the connections.")
         if failures >= 3:
             return "high", (
                 f"{failures} failed events in this set suggest brute force, "
@@ -251,10 +277,9 @@ class HeuristicProvider(AIProvider):
     def _pivots(self, ctx, users, hosts, ext_ips, hashes, events) -> list[PivotSuggestion]:
         """Suggest next investigative steps, each grounded in a template."""
         pivots: list[PivotSuggestion] = []
-        window = TimeWindow(
-            gte=_anchor(events) - timedelta(hours=settings.default_pivot_window_hours),
-            lte=_anchor(events) + timedelta(hours=settings.default_pivot_window_hours),
-        )
+        # Windows centre on the event that motivated the query (not on the
+        # first returned row) and use each angle's own template window.
+        anchor = ctx.anchor or _anchor(events)
         emitted: set[tuple[str, str]] = {(ctx.intent_key,
                                           _param_sig(ctx.intent_params))}
 
@@ -266,6 +291,8 @@ class HeuristicProvider(AIProvider):
             template = templates.TEMPLATE_INDEX.get(template_key)
             if not template:
                 return
+            window = TimeWindow(gte=anchor - template.window,
+                                lte=anchor + template.window)
             title, objective, reason = templates.render_texts(template, params)
             pivots.append(PivotSuggestion(
                 label=f"Investigate: {title}",
@@ -333,7 +360,7 @@ class HeuristicProvider(AIProvider):
             cmd = e.get("process_command_line") or ""
             if any(t in cmd.lower() for t in ("-enc", "downloadstring", "frombase64")):
                 params = templates._cmdline_pattern_params(
-                    CanonicalEvent(timestamp=_anchor(events),
+                    CanonicalEvent(timestamp=anchor,
                                    process_command_line=cmd, raw_content="{}"))
                 if params:
                     add("process.same_command_line_pattern", params, [])
@@ -443,6 +470,13 @@ def _score_summary(e: dict) -> tuple[float, list[str]]:
                                  "network-connection", "dns-query"):
         score += 0.5
     return score, reasons
+
+
+def _suspicious_cmdline(e: dict) -> bool:
+    cmd = (e.get("process_command_line") or "").lower()
+    return any(tok in cmd for tok in ("-enc", "encodedcommand", "downloadstring",
+                                      "frombase64", "invoke-expression", "-w hidden",
+                                      "windowstyle hidden"))
 
 
 def classify_result(summary: dict, *, recommended: bool, on_timeline: bool) -> str:

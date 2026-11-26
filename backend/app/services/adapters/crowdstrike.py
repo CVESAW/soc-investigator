@@ -88,7 +88,7 @@ class CrowdStrikeAdapter(QueryAdapter):
                                query_language="Falcon LogScale (CQL)",
                                index=self.repo, body={"query": cql})
 
-    def execute(self, translated, *, max_results):
+    def execute(self, translated, *, max_results, anchor=None):
         started = time.time()
         auth = self._bearer()
         payload = {

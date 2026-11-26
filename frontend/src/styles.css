@@ -444,6 +444,19 @@ button.danger-ghost:hover:not(:disabled) { background: rgba(240,96,58,.12); bord
   border-radius: 4px;
 }
 .menu button:hover:not(:disabled) { background: var(--bg-3); }
+.menu.right { left: auto; right: 0; }
+.menu-sub { display: block; font-size: 10px; color: var(--text-2);
+  margin-top: 2px; font-weight: 400; white-space: normal; }
+
+/* split button: primary action + caret that opens a menu of alternatives */
+.split-btn { display: inline-flex; align-items: stretch; }
+.split-btn > button:first-child {
+  border-top-right-radius: 0; border-bottom-right-radius: 0;
+}
+.split-btn > button.caret {
+  border-top-left-radius: 0; border-bottom-left-radius: 0;
+  margin-left: 1px; padding-left: 8px; padding-right: 8px;
+}
 
 /* ---- settings ---- */
 
@@ -530,3 +543,112 @@ button.danger-ghost:hover:not(:disabled) { background: rgba(240,96,58,.12); bord
 .nowrap { white-space: nowrap; }
 .flex { display: flex; align-items: center; gap: 8px; }
 .wrap { flex-wrap: wrap; }
+
+/* ---- popped-out panels (own browser window) ----------------------------
+   A pop-out is the same bundle rendering a single panel at a hash route, so
+   it reuses every panel style below; only the window chrome is new. */
+
+.popout { display: flex; flex-direction: column; height: 100%; background: var(--bg-0); }
+.popout-head {
+  display: flex; align-items: center; gap: 12px;
+  padding: 6px 12px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.popout-head .brand { font-weight: 700; letter-spacing: .3px; font-size: 12px; }
+.popout-head .brand .dot { color: var(--accent); }
+.popout-head .spacer { flex: 1; }
+.popout-label {
+  font-size: 12px; text-transform: uppercase; letter-spacing: .6px;
+  color: var(--text-1); font-weight: 600;
+}
+.popout-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+.popout-body > * { flex: 1; min-width: 0; min-height: 0; }
+
+/* tear-off affordance */
+.pop-btn { padding: 2px 7px; line-height: 1.2; }
+.dock-tab .pop {
+  color: var(--text-2); padding: 0 3px; border-radius: 3px; font-size: 11px;
+}
+.dock-tab .pop:hover { color: var(--accent); background: var(--bg-3); }
+.dock-tab.detached { font-style: italic; }
+
+.popped-placeholder .big { opacity: .55; }
+
+/* ---- soft-launch additions: warnings, queue, facets, case ---- */
+
+/* "this is not what it looks like" banner, e.g. a rule-engine fallback */
+.warn-banner {
+  border: 1px solid rgba(224,169,46,.5); background: rgba(224,169,46,.10);
+  color: var(--warn); border-radius: var(--r); padding: 6px 10px;
+  font-size: 12px; margin: 6px 0;
+}
+.warn-text { color: var(--warn); }
+
+/* small inline tables (evaluation findings, evidence, pivots) */
+.mini-table {
+  display: flex; min-height: 0;
+  border: 1px solid var(--border); border-radius: var(--r); overflow: hidden;
+}
+.eval-block > .h .n { color: var(--text-2); font-weight: 400; }
+.eval-block > .h button { margin-left: auto; text-transform: none; letter-spacing: 0; }
+
+/* key-event star */
+.star { color: var(--text-2); font-size: 13px; }
+.star.on { color: var(--warn); }
+.star.clickable { cursor: pointer; }
+.star.clickable:hover { color: var(--warn); }
+
+/* bulk-action toolbar above a multi-select table */
+.bulk-bar {
+  display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+  padding: 5px 12px; border-bottom: 1px solid var(--border);
+  background: rgba(76,141,255,.06);
+}
+.dtable-th input[type=checkbox] { width: auto; margin: 0; }
+
+/* query queue: table on top, selected query's card underneath */
+.queue-split { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.queue-split > .dtable { flex: 1 1 40%; }
+.queue-detail {
+  flex: 0 1 60%; min-height: 120px; overflow: auto;
+  border-top: 1px solid var(--border-strong);
+}
+.queue-detail .qcard { margin: 6px 8px; }
+.link { cursor: pointer; text-decoration: underline dotted; }
+.link:hover { color: var(--text-0); }
+
+/* results facets ("stack counting") strip */
+.facets-pane {
+  width: 300px; flex-shrink: 0; display: flex; flex-direction: column;
+  border-right: 1px solid var(--border); min-height: 0;
+}
+.facets-head { display: flex; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.facets-head select { padding: 3px 6px; font-size: 11px; }
+.facets-scope { padding: 3px 8px; border-bottom: 1px solid var(--border); }
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--r); overflow: hidden; flex-shrink: 0; }
+.seg span { padding: 3px 8px; font-size: 11px; cursor: pointer; color: var(--text-2); }
+.seg span.on { background: var(--accent-dim); color: #fff; }
+
+/* in-cell editors (case tables) */
+.cell-input {
+  width: 100%; padding: 1px 5px; font-size: 11px; border-radius: 4px;
+  border: 1px solid transparent; background: transparent; color: var(--text-1);
+}
+.cell-input:hover { border-color: var(--border); background: var(--bg-input); }
+.cell-input:focus { border-color: var(--accent-dim); background: var(--bg-input); color: var(--text-0); }
+select.cell-input { border-color: var(--border); background: var(--bg-input); }
+.s-good { color: var(--good) !important; }
+.s-warn { color: var(--warn) !important; }
+.s-bad { color: var(--bad) !important; }
+.s-muted { color: var(--text-2) !important; }
+
+/* case tab */
+.case-body { flex: 1; overflow: auto; padding: 10px 12px; min-height: 0; }
+.case-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.case-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+.case-text textarea { font-family: var(--sans); }
+@media (max-width: 1100px) { .case-form { grid-template-columns: 1fr; } }
+.ai-brief { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 10px; }
+.ai-brief summary { cursor: pointer; color: var(--ai); font-size: 12px; }

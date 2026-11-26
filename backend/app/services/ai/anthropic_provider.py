@@ -89,6 +89,21 @@ do not invent entity values.
 - Return a single line of valid Lucene query string syntax, nothing else."""
 
 
+_NO_CLIENT = "LLM client not configured (missing API key or SDK)"
+_EMPTY = "model returned no usable output"
+
+
+def _why(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _brief_block(brief: str) -> str:
+    if not brief:
+        return ""
+    return (f"Case brief (what the analyst already knows, ran and dismissed):\n"
+            f"{brief}\n\n")
+
+
 def _catalog_text() -> str:
     return "\n".join(catalog_lines())
 
@@ -113,18 +128,21 @@ class AnthropicProvider(AIProvider):
 
     # ------------------------------------------------------------------
 
-    def generate_queries(self, events: list[EventForAI], *,
-                         scope: str) -> QueryGenerationOutput:
+    def generate_queries(self, events: list[EventForAI], *, scope: str,
+                         case_brief: str = "") -> QueryGenerationOutput:
         if self._client is None:
-            return self._fallback.generate_queries(events, scope=scope)
+            return self._fell_back(_NO_CLIENT).generate_queries(events, scope=scope)
         try:
             payload = self._events_payload(events, scope)
             system = _SYSTEM_GENERATE.format(catalog=_catalog_text())
             user = (
                 f"Scope: {scope} ('new' = only propose angles not yet covered; "
                 f"'all' = reassess the whole timeline).\n\n"
-                f"Timeline events (JSON):\n{json.dumps(payload, indent=2)}\n\n"
-                f"Propose investigation queries. Return between 1 and 12.")
+                + _brief_block(case_brief)
+                + f"Timeline events (JSON):\n{json.dumps(payload, indent=2)}\n\n"
+                f"Propose investigation queries. Return between 1 and 12. Do "
+                f"not propose anything the case brief lists as already run, "
+                f"queued or dismissed.")
             result = self._client.messages.parse(
                 model=settings.anthropic_model,
                 max_tokens=8000,
@@ -137,17 +155,17 @@ class AnthropicProvider(AIProvider):
             validated = self._filter_valid_queries(output)
             if not validated.queries:
                 log.info("Anthropic returned no valid queries; using heuristic")
-                return self._fallback.generate_queries(events, scope=scope)
+                return self._fell_back(_EMPTY).generate_queries(events, scope=scope)
             return validated
         except Exception as exc:                          # noqa: BLE001
             log.warning("Anthropic generate_queries failed: %s", exc)
             if settings.ai_fallback_to_heuristic:
-                return self._fallback.generate_queries(events, scope=scope)
+                return self._fell_back(_why(exc)).generate_queries(events, scope=scope)
             raise
 
     def evaluate_results(self, ctx: EvaluationContext) -> EvaluationOutput:
         if self._client is None:
-            return self._fallback.evaluate_results(ctx)
+            return self._fell_back(_NO_CLIENT).evaluate_results(ctx)
         try:
             system = _SYSTEM_EVALUATE.format(catalog=_catalog_text())
             payload = {
@@ -157,12 +175,16 @@ class AnthropicProvider(AIProvider):
                 "total_hits": ctx.total_hits,
                 "total_is_exact": ctx.total_is_exact,
                 "returned": ctx.returned,
+                "completeness": ctx.completeness,
+                "completeness_note": ctx.completeness_note,
+                "anchor_time": ctx.anchor.isoformat() if ctx.anchor else None,
                 "results": [{"result_id": r.result_id, "fields": r.summary,
                              "already_on_timeline":
                                  r.result_id in ctx.on_timeline_result_ids}
                             for r in ctx.results[:settings.ai_max_results_in_context]],
             }
-            user = (f"Evaluate these query results:\n{json.dumps(payload, indent=2, default=str)}\n\n"
+            user = (_brief_block(ctx.case_brief)
+                    + f"Evaluate these query results:\n{json.dumps(payload, indent=2, default=str)}\n\n"
                     f"Only reference result_id values that appear above in "
                     f"recommended_evidence.")
             result = self._client.messages.parse(
@@ -177,12 +199,12 @@ class AnthropicProvider(AIProvider):
         except Exception as exc:                          # noqa: BLE001
             log.warning("Anthropic evaluate_results failed: %s", exc)
             if settings.ai_fallback_to_heuristic:
-                return self._fallback.evaluate_results(ctx)
+                return self._fell_back(_why(exc)).evaluate_results(ctx)
             raise
 
     def review_results(self, ctx) -> ResultReviewOutput:
         if self._client is None:
-            return self._fallback.review_results(ctx)
+            return self._fell_back(_NO_CLIENT).review_results(ctx)
         try:
             payload = {
                 "objective": ctx.query_objective, "reason": ctx.query_reason,
@@ -204,7 +226,7 @@ class AnthropicProvider(AIProvider):
         except Exception as exc:                          # noqa: BLE001
             log.warning("Anthropic review_results failed: %s", exc)
             if settings.ai_fallback_to_heuristic:
-                return self._fallback.review_results(ctx)
+                return self._fell_back(_why(exc)).review_results(ctx)
             raise
 
     def _merge_review(self, output: ResultReviewOutput, ctx) -> ResultReviewOutput:
@@ -223,7 +245,7 @@ class AnthropicProvider(AIProvider):
 
     def draft_query(self, title, entities):
         if self._client is None:
-            return self._fallback.draft_query(title, entities)
+            return self._fell_back(_NO_CLIENT).draft_query(title, entities)
         try:
             ents = [{"kind": e.kind, "value": e.value} for e in entities[:50]]
             user = (f"Title: {title}\n\nKnown investigation entities:\n"
@@ -242,7 +264,7 @@ class AnthropicProvider(AIProvider):
         except Exception as exc:                          # noqa: BLE001
             log.warning("Anthropic draft_query failed: %s", exc)
             if settings.ai_fallback_to_heuristic:
-                return self._fallback.draft_query(title, entities)
+                return self._fell_back(_why(exc)).draft_query(title, entities)
             raise
 
     # ------------------------------------------------------------------
