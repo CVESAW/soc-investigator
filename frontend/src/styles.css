@@ -203,6 +203,14 @@ a { color: var(--accent); text-decoration: none; }
 .dtable-th.sortable { cursor: pointer; }
 .dtable-th.sortable:hover { color: var(--text-0); background: var(--bg-3); }
 .dtable-th .th-sort { color: var(--accent); font-size: 9px; flex-shrink: 0; }
+/* column resize: drag a header's right edge, double-click it to reset */
+.dtable-th { position: relative; }
+.dtable-th .th-resize {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 6px;
+  cursor: col-resize; touch-action: none; z-index: 1;
+}
+.dtable-th .th-resize:hover, .dtable-th .th-resize.dragging { background: var(--accent); opacity: .6; }
+body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-select: none !important; }
 .dtable-row {
   display: grid; position: absolute; top: 0; left: 0; width: 100%;
   align-items: center;
@@ -607,6 +615,8 @@ button.danger-ghost:hover:not(:disabled) { background: rgba(240,96,58,.12); bord
   background: rgba(76,141,255,.06);
 }
 .dtable-th input[type=checkbox] { width: auto; margin: 0; }
+.bulk-bar input[type=checkbox] { width: auto; margin: 0; }
+.bulk-bar .bulk-progress { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* query queue: table on top, selected query's card underneath */
 .queue-split { flex: 1; min-height: 0; display: flex; flex-direction: column; }

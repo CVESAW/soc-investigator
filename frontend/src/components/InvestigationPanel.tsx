@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { ExecutionBrief, Investigation, Query, TimelineEvent } from "../api/types";
+import type { BulkResult, ExecutionBrief, Investigation, Query, TimelineEvent } from "../api/types";
 import { QueryCard } from "./QueryCard";
 import { AddQueryModal } from "./Modals";
 import { Column, DataTable, selectColumn, useRowSelection } from "./DataTable";
@@ -15,7 +15,7 @@ interface Props {
   investigation?: Investigation;
   queries: Query[];
   events: TimelineEvent[];
-  onQueriesChanged: () => void;
+  onQueriesChanged: () => void | Promise<void>;
   onOpenResults: (executionId: string, queryTitle: string) => void;
   /** Jump to a bottom-dock tab ("pivots" | "case"). */
   onOpenDockTab?: (tab: string) => void;
@@ -33,6 +33,20 @@ type BulkAction = "execute" | "reject" | "restore";
 
 const latestOf = (q: Query): ExecutionBrief | undefined => q.executions[q.executions.length - 1];
 
+type ReviewItem = BulkResult["results"][number];
+
+function reviewSummary(results: ReviewItem[], total: number, stopped: boolean): string {
+  const sum = (k: "reviewed" | "relevant_new") => results.reduce((n, r) => n + (r[k] ?? 0), 0);
+  const bits = [
+    `${results.filter((r) => r.ran).length} run`,
+    `${results.filter((r) => r.evaluated).length} evaluated`,
+  ];
+  if (sum("reviewed")) bits.push(`${sum("reviewed").toLocaleString()} hits AI-reviewed`);
+  bits.push(`${sum("relevant_new").toLocaleString()} new relevant`);
+  return (stopped ? `Stopped after ${results.length} of ${total}. ` : "") +
+    `${bulkSummary("Reviewed", results)} ${bits.join(" · ")}.`;
+}
+
 // The query queue: a priority-sorted table (Timeline Explorer style) with
 // multi-select bulk actions. Selecting a row opens its full card underneath.
 export function InvestigationPanel(props: Props) {
@@ -41,6 +55,12 @@ export function InvestigationPanel(props: Props) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [bulkBusy, setBulkBusy] = useState<BulkAction | null>(null);
+  const [everyLine, setEveryLine] = useState(true);
+  const [review, setReview] = useState<{
+    id: string; title: string; done: number; total: number; stopping: boolean;
+  } | null>(null);
+  const stopReview = useRef(false);
+  useEffect(() => () => { stopReview.current = true; }, []);
 
   const counts = useMemo(() => ({
     all: queries.length,
@@ -78,6 +98,37 @@ export function InvestigationPanel(props: Props) {
     props.onQueriesChanged();
   };
 
+  // Run + AI review, one query per request (highest priority first) so the
+  // table updates as each finishes and the analyst can stop between queries.
+  const bulkReview = async () => {
+    const todo = queries.filter((q) => sel.picked.has(q.id))
+      .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+    if (!todo.length) return;
+    stopReview.current = false;
+    const results: ReviewItem[] = [];
+    for (const [i, q] of todo.entries()) {
+      if (stopReview.current) break;
+      setReview((r) => ({ id: q.id, title: q.title, done: i, total: todo.length,
+                          stopping: r?.stopping ?? false }));
+      try {
+        const r = await api.bulkQueries([q.id], "review", { everyLine });
+        results.push(...r.results);
+      } catch (e) {
+        results.push({ id: q.id, ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      await props.onQueriesChanged();
+    }
+    setReview(null);
+    sel.clear();
+    notify(reviewSummary(results, todo.length, results.length < todo.length),
+      results.some((x) => !x.ok));
+  };
+
+  const stop = () => {
+    stopReview.current = true;
+    setReview((r) => r && { ...r, stopping: true });
+  };
+
   const columns: Column<Query>[] = [
     selectColumn(sel, (q) => q.id),
     {
@@ -98,7 +149,9 @@ export function InvestigationPanel(props: Props) {
     },
     {
       key: "status", label: "Status", width: 100,
-      render: (q) => statusBadge(q.status),
+      render: (q) => q.id === review?.id
+        ? <span className="flex" style={{ gap: 4 }}><Spinner /> AI review…</span>
+        : statusBadge(q.status),
     },
     {
       key: "hits", label: "Hits", width: 120,
@@ -188,21 +241,46 @@ export function InvestigationPanel(props: Props) {
         ))}
       </div>
 
-      {sel.picked.size > 0 && (
+      {(sel.picked.size > 0 || review) && (
         <div className="bulk-bar">
-          <span className="badge">{sel.picked.size} selected</span>
-          <button className="sm good" disabled={!!bulkBusy} onClick={() => bulk("execute")}
+          {sel.picked.size > 0 && <span className="badge">{sel.picked.size} selected</span>}
+          <button className="sm primary" disabled={!!bulkBusy || !!review || !sel.picked.size}
+            onClick={bulkReview}
+            title={"For each ticked query, highest priority first: run it if it has no results yet " +
+              "(results already held are not re-run), have the AI evaluate the results, then, " +
+              "with 'every hit' ticked, have the AI judge every stored hit."}>
+            {review ? <Spinner /> : "✦"} Run + AI review
+          </button>
+          <label className="hint flex" style={{ gap: 4, cursor: "pointer" }}
+            title={"Also have the AI judge every stored hit, not just the sample the evaluation " +
+              "reads. Slower: one model call per batch of hits."}>
+            <input type="checkbox" checked={everyLine} disabled={!!review}
+              onChange={(e) => setEveryLine(e.target.checked)} />
+            every hit
+          </label>
+          <button className="sm good" disabled={!!bulkBusy || !!review} onClick={() => bulk("execute")}
             title="Run the selected queries one after another">
             {bulkBusy === "execute" ? <Spinner /> : "▶"} Run
           </button>
-          <button className="sm" disabled={!!bulkBusy} onClick={() => bulk("reject")}>
+          <button className="sm" disabled={!!bulkBusy || !!review} onClick={() => bulk("reject")}>
             {bulkBusy === "reject" ? <Spinner /> : "✕"} Reject
           </button>
-          <button className="sm" disabled={!!bulkBusy} onClick={() => bulk("restore")}>
+          <button className="sm" disabled={!!bulkBusy || !!review} onClick={() => bulk("restore")}>
             {bulkBusy === "restore" ? <Spinner /> : "↩"} Restore
           </button>
-          <button className="ghost sm" disabled={!!bulkBusy} onClick={sel.clear}>clear</button>
+          <button className="ghost sm" disabled={!!bulkBusy || !!review} onClick={sel.clear}>clear</button>
           {bulkBusy === "execute" && <span className="hint">running sequentially…</span>}
+          {review && (
+            <>
+              <span className="hint bulk-progress" title={review.title}>
+                {review.stopping ? "finishing" : "AI-reviewing"} {review.done + 1}/{review.total}: {review.title}
+              </span>
+              {!review.stopping && (
+                <button className="ghost sm" onClick={stop}
+                  title="Stop after the query being reviewed now">stop</button>
+              )}
+            </>
+          )}
         </div>
       )}
 

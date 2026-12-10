@@ -119,10 +119,14 @@ def restore_query(query_id: str, db: Session = Depends(get_db)):
 
 @router.post("/queries/bulk")
 def bulk_queries(body: BulkQueryRequest, db: Session = Depends(get_db)):
-    """Run, reject or restore several queries. Execution is sequential."""
+    """Run, reject, restore or review several queries, one after another.
+    review = run if not yet run, AI-evaluate, and (every_line) AI-review
+    every stored row."""
     ops = {"execute": query_engine.execute_query,
            "reject": query_engine.reject_query,
-           "restore": query_engine.restore_query}
+           "restore": query_engine.restore_query,
+           "review": lambda db, qid: query_engine.run_and_review(
+               db, qid, every_line=body.every_line)}
     results = []
     for qid in body.query_ids:
         try:
@@ -131,6 +135,9 @@ def bulk_queries(body: BulkQueryRequest, db: Session = Depends(get_db)):
             item = {"id": qid, "ok": True, "status": q.status if q else None}
             if body.action == "execute" and out.status == "failed":
                 item.update(ok=False, error=out.error)
+            if body.action == "review":
+                item.update(out)
+                item["ok"] = "error" not in out
             results.append(item)
         except engine.EngineError as exc:
             db.rollback()

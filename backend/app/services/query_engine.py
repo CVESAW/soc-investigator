@@ -13,7 +13,7 @@ import inspect
 import json
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -593,10 +593,53 @@ def ai_review_all_results(db: Session, execution_id: str) -> dict:
             else:
                 r.verdict = "relevant" if on_tl else "relevant_new"
             counts[r.verdict] += 1
-        db.flush()
+        # Commit per batch so SQLite's write lock is not held across the next
+        # model call: a long review must not lock out other writes.
+        db.commit()
 
-    db.commit()
     return {"reviewed": len(results), "provider": provider.name, **counts}
+
+
+def run_and_review(db: Session, query_id: str, *, every_line: bool = True) -> dict:
+    """The queue's bulk "Run + AI review" for one query: run it only if it has
+    no completed result yet, AI-evaluate that result (summary, findings,
+    pivots, per-row verdicts) unless it already has an evaluation, then --
+    when every_line is set -- have the AI judge every stored row.
+
+    Results already held are never re-run. The per-line review goes last
+    because evaluation re-scores every row and would otherwise overwrite the
+    AI's line verdicts."""
+    query = db.get(InvestigationQuery, query_id)
+    if query is None:
+        raise EngineError(f"Query {query_id} not found.")
+    if query.status == "rejected":
+        raise EngineError("This query was rejected. Restore it before running.")
+    if query.status == "running":
+        raise EngineError("This query is already running.")
+
+    out: dict = {"ran": False, "evaluated": False, "reviewed": 0}
+    execution = max(query.executions, default=None,
+                    key=lambda e: e.started_at.replace(tzinfo=None))
+    if execution is None or execution.status != "complete":
+        execution = execute_query(db, query.id)
+        out["ran"] = True
+    out["execution_id"] = execution.id
+    if execution.status != "complete":
+        out["error"] = f"Execution failed: {execution.error or 'unknown error'}"
+        return out
+
+    if execution.evaluation is None:
+        evaluate_execution(db, execution.id)
+        out["evaluated"] = True
+    if every_line:
+        out["reviewed"] = ai_review_all_results(db, execution.id)["reviewed"]
+
+    tally = dict(db.query(QueryResult.verdict, func.count(QueryResult.id))
+                 .filter(QueryResult.execution_id == execution.id)
+                 .group_by(QueryResult.verdict).all())
+    for verdict in ("relevant_new", "relevant", "irrelevant"):
+        out[verdict] = tally.get(verdict, 0)
+    return out
 
 
 def _query_anchor(query: InvestigationQuery) -> datetime | None:

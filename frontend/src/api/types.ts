@@ -223,7 +223,12 @@ export interface AutoRunSummary {
 }
 
 export interface BulkResult {
-  results: { id: string; ok: boolean; status?: string; query_id?: string; error?: string }[];
+  results: {
+    id: string; ok: boolean; status?: string; query_id?: string; error?: string;
+    // action "review" only
+    ran?: boolean; evaluated?: boolean; reviewed?: number; execution_id?: string;
+    relevant_new?: number; relevant?: number; irrelevant?: number;
+  }[];
 }
 
 export interface FacetValue { value: string; count: number }

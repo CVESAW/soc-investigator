@@ -123,9 +123,14 @@ export const api = {
     req<Query>("POST", `/api/queries/${queryId}/reject`),
   restoreQuery: (queryId: string) =>
     req<Query>("POST", `/api/queries/${queryId}/restore`),
-  // execute runs sequentially and synchronously on the server.
-  bulkQueries: (queryIds: string[], action: "execute" | "reject" | "restore") =>
-    req<BulkResult>("POST", "/api/queries/bulk", { query_ids: queryIds, action }),
+  // execute/review run sequentially and synchronously on the server. review =
+  // run if not yet run, AI-evaluate, and (everyLine) AI-review every stored row.
+  bulkQueries: (queryIds: string[], action: "execute" | "reject" | "restore" | "review",
+                opts: { everyLine?: boolean } = {}) =>
+    req<BulkResult>("POST", "/api/queries/bulk", {
+      query_ids: queryIds, action,
+      ...(opts.everyLine !== undefined ? { every_line: opts.everyLine } : {}),
+    }),
 
   execute: (queryId: string) =>
     req<{ execution: ExecutionBrief; error?: string }>(

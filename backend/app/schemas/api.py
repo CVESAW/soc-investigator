@@ -135,4 +135,7 @@ class BulkPivotRequest(BaseModel):
 
 class BulkQueryRequest(BaseModel):
     query_ids: list[str] = Field(min_length=1, max_length=200)
-    action: str = Field(pattern="^(execute|reject|restore)$")
+    action: str = Field(pattern="^(execute|reject|restore|review)$")
+    # review only: also have the AI judge every stored row (not just the
+    # evaluation's context sample).
+    every_line: bool = True
