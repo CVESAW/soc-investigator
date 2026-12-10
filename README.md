@@ -2,6 +2,7 @@
 
 ![Cursor for SOC demo: paste an event, investigate, run the suggested queries, review the results](docs/screenshots/demo.gif)
 
+
 We're at the stage now where, if all the available evidence sat behind an API
 or in a pile of CSVs, you could probably just set Claude Code loose on an
 investigation and watch it gather most of the evidence.
@@ -13,9 +14,9 @@ one there:
   before you can say why.
 - **Humans can check things a tool can't**, like the specific context of an
   organisation or its network.
-- **It's the kind of important task where a human should be in the loop.**
+- **Humans should still control important tasks such security analysis.**
 
-So while I was playing around with using Claude Code to review investigative
+So while I was playing around with using Claude Code to review (test) investigative
 data, I built this tool instead, so that the human stays in the loop. You work
 from a curated timeline of events. The AI proposes queries and pivots, and you
 decide which ones run and what counts as evidence.
@@ -91,7 +92,7 @@ copy out of your SIEM as JSON is a valid starting point.
 Click a step to open it.
 
 <details>
-<summary><b>1. Find a starting point in the SIEM</b></summary>
+<summary><b>1. Find a starting point in the SIEM (this is how I found the initial suspicious data, doesn't use the tool)</b></summary>
 
 When I expect PowerShell abuse, the first thing I run in Kibana is a wide net
 over the command line:
