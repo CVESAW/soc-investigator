@@ -21,6 +21,18 @@ and source-derived content, so the three can never be confused.
 
 ---
 
+## See it in action
+
+![Timeline built from one pasted PowerShell event](docs/screenshots/walkthrough/12-timeline-grown.png)
+
+**[Walkthrough: from one suspicious PowerShell event to a 44-event timeline](docs/WALKTHROUGH.md)**
+follows a real investigation on the bundled APT29 dataset, with screenshots of
+every step: finding a starting event in Kibana, pasting the raw JSON, running
+the suggested queries, having the AI review results line by line, and pivoting
+again on what it finds.
+
+---
+
 ## The investigation loop
 
 ```
@@ -64,10 +76,10 @@ event?", and "why was it considered relevant?".
                                │    ├─ provenance graph       │
       NEVER touches ES         │    │                         │
                                │    ├─ AIProvider ────────────┼─▶ heuristic (offline default)
-                               │    │                         │   or OpenAI / Claude
+                               │    │                         │   or OpenAI / Claude / local model
                                │    └─ QueryAdapter ──────────┼─▶ Elastic adapter ─▶ Elasticsearch
-                               │        (interface)           │   (future: Splunk, SentinelOne…)
-                               └──────────────────────────────┘
+                               │        (interface)           │   (+ Splunk, Wazuh, CrowdStrike,
+                               └──────────────────────────────┘    SentinelOne — untested)
 ```
 
 Two abstraction seams keep the moat (the engine) independent of vendors:
@@ -104,7 +116,7 @@ soc_tool/
 │   │   │   ├── adapters/        QueryAdapter interface + Elastic
 │   │   │   └── ai/              AIProvider interface + heuristic + OpenAI + Claude
 │   │   └── routers/             HTTP API
-│   ├── tests/                   65 tests incl. e2e Scenario A & B
+│   ├── tests/                   87 tests incl. e2e Scenario A & B
 │   └── README.md
 │
 └── frontend/                   # React + TypeScript workspace
@@ -194,7 +206,7 @@ ELASTIC_URL=http://localhost:9200
 ELASTIC_USERNAME=soc_app
 ELASTIC_PASSWORD=<from infrastructure/elastic/.env>
 ELASTIC_INDEX_PATTERN=soc-events-*
-AI_PROVIDER=openai               # "heuristic" | "openai" | "anthropic"
+AI_PROVIDER=openai               # "heuristic" | "openai" | "anthropic" | "ollama"
 OPENAI_API_KEY=                  # required only for AI_PROVIDER=openai
 OPENAI_MODEL=gpt-5.4
 OPENAI_REASONING_EFFORT=low      # "" | low | medium | high
@@ -222,6 +234,10 @@ Set `AI_PROVIDER` in `backend/.env`:
   `OPENAI_BASE_URL` points it at Azure/a gateway/an OpenAI-compatible host.
 - **`anthropic`** — calls Claude (`claude-opus-4-8`) through the official SDK
   with `messages.parse` and validated Pydantic output. Set `ANTHROPIC_API_KEY`.
+- **`ollama`** — any local or self-hosted model behind an OpenAI-compatible
+  `/v1` endpoint (Ollama, LM Studio, vLLM, llama.cpp server). Set
+  `OLLAMA_BASE_URL` and `OLLAMA_MODEL`. Pointed at localhost, nothing leaves
+  the machine.
 
 Both LLM providers fall back to the heuristic engine on any error (unless
 `AI_FALLBACK_TO_HEURISTIC=false`), so the loop never breaks because of the LLM.
@@ -340,7 +356,7 @@ event a real investigation state rather than a boolean "seen".
 
 ## Testing (Part 23)
 
-65 tests, all passing:
+87 tests, all passing (the 4 end-to-end tests need the local Elastic running):
 
 ```bash
 cd backend && .venv/Scripts/python -m pytest tests/ -q
@@ -372,8 +388,8 @@ cd backend && .venv/Scripts/python -m pytest tests/ -q
 - **Heuristic provider is rule-based**, not an LLM. It is genuinely useful and
   deterministic, but an LLM provider produces richer reasoning. It exists so the
   product works with zero external dependencies and is fully testable.
-- **One SIEM (Elastic).** Splunk/SentinelOne adapters are designed for but not
-  implemented (Part 22).
+- **One verified SIEM (Elastic).** Connectors for Splunk, Wazuh, CrowdStrike
+  and SentinelOne are written but have not been tested against live systems.
 - **"Go to Query"** (open in native SIEM UI) is deliberately not built (Part 3).
 - **Timeline loads all events for an investigation** into the client (virtualized
   render). Fine for realistic case sizes; very large cases would need windowed
@@ -383,8 +399,10 @@ cd backend && .venv/Scripts/python -m pytest tests/ -q
   the real Elastic dataset. **The Anthropic provider path** is validated by
   construction and by unit tests, but has not been exercised against a live
   Anthropic key in this build.
-- **No LLM-cost controls.** There is no token budget, caching, or rate limiting;
-  generation is ~20–60s and evaluation ~15–25s per call on `gpt-5.4`.
+- **Limited LLM-cost controls.** Automation is bounded by per-pass caps
+  (Settings › Automation), but there is no token budget, caching, or rate
+  limiting, and line-by-line AI review reads every stored hit. Generation is
+  ~20–60s and evaluation ~15–25s per call on `gpt-5.4`.
 
 ---
 
