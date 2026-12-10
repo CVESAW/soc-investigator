@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
 set "ROOT=%~dp0"
-title SOC Investigator - launcher
+title Cursor for SOC - launcher
 
 echo ==========================================================
-echo    SOC Investigator - launching all services
+echo    Cursor for SOC - launching all services
 echo ==========================================================
 echo.
 

@@ -46,13 +46,13 @@ export function PopoutRoot({ route }: { route: PopoutRoute }) {
   useEffect(() => {
     document.title = investigation
       ? `${label} — ${investigation.title}`
-      : `${label} — SOC Investigator`;
+      : `${label} — Cursor for SOC`;
   }, [label, investigation]);
 
   return (
     <div className="popout">
       <div className="popout-head">
-        <div className="brand">SOC<span className="dot">·</span>Investigator</div>
+        <div className="brand">Cursor for SOC</div>
         <span className="popout-label">{label}</span>
         {investigation && <span className="hint">{investigation.title}</span>}
         <div className="spacer" />

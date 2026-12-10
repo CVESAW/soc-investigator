@@ -297,7 +297,7 @@ export default function App() {
   return (
     <div className="app">
       <div className="topbar">
-        <div className="brand">SOC<span className="dot">·</span>Investigator</div>
+        <div className="brand">Cursor for SOC</div>
         <select
           value={current?.id || ""}
           onChange={(e) => selectInvestigation(e.target.value)}

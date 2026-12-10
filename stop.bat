@@ -1,9 +1,9 @@
 @echo off
 setlocal
 set "ROOT=%~dp0"
-title SOC Investigator - stop
+title Cursor for SOC - stop
 
-echo Stopping SOC Investigator services...
+echo Stopping Cursor for SOC services...
 
 REM Close the backend and frontend windows opened by start.bat (by title).
 taskkill /FI "WINDOWTITLE eq SOC backend :8000*" /T /F >nul 2>&1

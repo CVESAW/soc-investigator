@@ -142,7 +142,7 @@ export function QueryCard(props: Props) {
 
           <div className="qcard-section">
             <div className="label flex" style={{ justifyContent: "space-between" }}>
-              <span>{isManual ? "Query" : "Query &amp; technical details"}</span>
+              <span>{isManual ? "Query" : "Query & technical details"}</span>
               <button className="ghost sm" onClick={(e) => { e.stopPropagation(); setShowQuery(!showQuery); }}>
                 {showQuery ? "hide" : "show"}
               </button>

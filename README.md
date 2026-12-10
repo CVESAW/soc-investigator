@@ -1,5 +1,7 @@
 # Cursor for SOC
 
+![Cursor for SOC demo: paste an event, investigate, run the suggested queries, review the results](docs/screenshots/demo.gif)
+
 We're at the stage now where, if all the available evidence sat behind an API
 or in a pile of CSVs, you could probably just set Claude Code loose on an
 investigation and watch it gather most of the evidence.
@@ -44,15 +46,297 @@ always check and it's missing, it's one template to add: see
 
 ---
 
-## See it in action
+## Quick start
 
-![Timeline built from one pasted PowerShell event](docs/screenshots/walkthrough/12-timeline-grown.png)
+You need Docker, with roughly 5 GB of memory available to it. Nothing else has
+to be installed.
 
-**[Walkthrough: from one suspicious PowerShell event to a 44-event timeline](docs/WALKTHROUGH.md)**
-follows a real investigation on the bundled APT29 dataset, with screenshots of
-every step: finding a starting event in Kibana, pasting the raw JSON, running
-the suggested queries, having the AI review results line by line, and pivoting
-again on what it finds.
+```bash
+git clone https://github.com/CVESAW/soc-investigator.git
+cd soc-investigator
+./quickstart.sh            # Windows (PowerShell): .\quickstart.ps1
+```
+
+The script is safe to re-run. It:
+
+1. generates random local passwords for the Elastic stack (first run only);
+2. starts Elasticsearch and Kibana, then downloads and indexes the
+   [example dataset](#example-data) (first run only, about 4 minutes);
+3. creates `backend/.env` if you don't have one;
+4. builds and starts the backend and frontend.
+
+Then open <http://localhost:5173>, create an investigation, click
+**Paste Event** (there are built-in samples) and hit **Investigate**.
+
+Out of the box it uses the offline rule-based engine, so it works with no API
+key. To use an LLM, set `AI_PROVIDER` and the matching key in `backend/.env`
+(see [AI providers](#ai-providers)) and run `docker compose up -d` again.
+
+Everything binds to `127.0.0.1` only. To run the backend and frontend directly
+on your machine instead of in Docker, see
+[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
+
+---
+
+## Walkthrough: from one suspicious PowerShell event to a 44-event timeline
+
+This is a real investigation, start to finish, on the bundled APT29 dataset
+(~197k events, loaded by `infrastructure/elastic`). It starts the way most
+hunts start, with a broad search in the SIEM, and shows where Cursor for SOC
+takes over.
+
+Nothing here is specific to PowerShell or to this dataset. Any event you can
+copy out of your SIEM as JSON is a valid starting point.
+
+Click a step to open it.
+
+<details>
+<summary><b>1. Find a starting point in the SIEM</b></summary>
+
+When I expect PowerShell abuse, the first thing I run in Kibana is a wide net
+over the command line:
+
+```
+process.command_line : (
+  *invoke-* OR
+  *iex* OR
+  *base64* OR
+  *FromBase64String* OR
+  *-enc* OR
+  *encodedcommand* OR
+  *DownloadString* OR
+  *DownloadFile* OR
+  *Net.WebClient* OR
+  *Start-BitsTransfer* OR
+  *ExecutionPolicy* OR
+  *WindowStyle* OR
+  *Reflection.Assembly* OR
+  *GzipStream* OR
+  *DeflateStream*
+)
+```
+
+It covers the usual tells: download cradles (`DownloadString`, `Net.WebClient`,
+`Start-BitsTransfer`), encoded or compressed payloads (`-enc`,
+`FromBase64String`, `GzipStream`), in-memory loading (`Reflection.Assembly`,
+`iex`), and the flags people use to hide a window or get round execution
+policy. It is deliberately noisy. The point is to find one event worth pulling
+on, not to be a detection rule.
+
+On this dataset it returns 38 documents, and they are not subtle:
+`powershell.exe -nop -w hidden` building a script block out of a
+gzip-compressed, base64-encoded blob.
+
+![Kibana Discover showing 38 hits of hidden, encoded PowerShell](docs/screenshots/walkthrough/01-kibana-hunt.png)
+
+</details>
+
+<details>
+<summary><b>2. Copy the raw event</b></summary>
+
+Open one of the hits, switch the document flyout to the **JSON** tab and use
+**Copy to clipboard**. You want the whole document, not a few columns.
+
+![Kibana document flyout on the JSON tab with Copy to clipboard](docs/screenshots/walkthrough/02-kibana-copy-json.png)
+
+</details>
+
+<details>
+<summary><b>3. Paste it into Cursor for SOC</b></summary>
+
+Create an investigation, click **Paste Event** and paste the JSON exactly as it
+came out of Kibana. There is nothing to clean up first. The tool accepts ECS,
+raw Windows event log JSON, or anything generic, and works out the fields
+itself.
+
+![Paste raw security event dialog with the copied JSON](docs/screenshots/walkthrough/03-paste-event.png)
+
+Click **Normalize & add to timeline**. The event is mapped onto the canonical
+schema (time, type, activity, user, host, IPs, process, command line) and
+becomes the first row of the timeline. The original document is kept verbatim
+as Raw Content and is never modified.
+
+![Timeline with the single pasted PowerShell event for user pbeesly on host scranton](docs/screenshots/walkthrough/04-timeline-first-event.png)
+
+</details>
+
+<details>
+<summary><b>4. Investigate</b></summary>
+
+With one event on the timeline, the **Investigate** button lights up. The
+number next to it (24 here) is how many investigative angles the timeline
+raises that no query has covered yet.
+
+![Investigate button with its tooltip: generate queries for investigative angles not yet covered by the timeline](docs/screenshots/walkthrough/05-investigate-button.png)
+
+Click it and the AI proposes a set of pivots from the data it can see. From
+this one event it suggested nine, each tied to a named intent and to the
+question it is meant to answer:
+
+| Query | Question |
+|---|---|
+| Host-wide activity on scranton around the event | scope hosts |
+| Authentication pattern for pbeesly | scope accounts |
+| Remote administration activity involving the host | lateral movement |
+| Process executions by pbeesly around the event | execution |
+| Other PowerShell activity by pbeesly | execution |
+| PowerShell network activity | c2 |
+| Service-based persistence changes on scranton | persistence |
+| Scheduled task persistence on scranton | persistence |
+| Remote terminal access involving scranton | lateral movement |
+
+![Nine suggested queries, all in the ready state](docs/screenshots/walkthrough/06-suggested-queries.png)
+
+These are proposals. Nothing has touched the SIEM yet. The AI picks intents
+from a fixed catalogue and fills them with entities taken from your events; it
+never writes raw query syntax, and every query is bounded by a time range, a
+size cap and a timeout.
+
+</details>
+
+<details>
+<summary><b>5. Run the queries</b></summary>
+
+You can run queries one at a time, or tick the header checkbox and run the lot.
+Here I select all nine and click **Run**. **Reject** drops any you don't want.
+
+![All nine queries selected with the Run, Reject and Restore bulk actions](docs/screenshots/walkthrough/07-run-all.png)
+
+</details>
+
+<details>
+<summary><b>6. Triage by hit count</b></summary>
+
+Each query now shows how much it found. This is where you decide what deserves
+attention: go down the list and pick which results to look at.
+
+![Hit counts per query: 50,000+, 94, 365, 313 and 15,910](docs/screenshots/walkthrough/08-hit-counts.png)
+
+A green badge means the full result set was stored. An amber warning badge
+(`50,000+ HITS`, `15,910 HITS`) means the search matched more than was stored,
+so that query is too broad to read as it stands and "no finding" from it would
+not be a real negative. Small, specific result sets are usually the best place
+to start.
+
+</details>
+
+<details>
+<summary><b>7. Read the results</b></summary>
+
+Open a query and click **Open Results**. Each result set opens in its own tab
+below the query list, in the same normalized columns as the timeline, with
+filtering and **Facets** for a quick breakdown of the values.
+
+"Remote terminal access involving scranton" came back with only six hits, and
+they are interesting ones: RemoteInteractive logons for `pbeesly` from
+`172.18.39.2`.
+
+![Results tab for the remote terminal access query, six hits, all unrated](docs/screenshots/walkthrough/09-results-tab.png)
+
+Every row has an **Evaluation** dropdown. You can rate rows yourself, or let
+the AI do the first pass.
+
+</details>
+
+<details>
+<summary><b>8. Have the AI review line by line</b></summary>
+
+**AI-review every line** sends each stored hit to the model and gives it a
+verdict: **Relevant New Finding**, **Relevant Similar Finding** or
+**Irrelevant**. The verdicts are suggestions in the same dropdown, so you can
+overrule any of them.
+
+![The same results after AI review, rows marked Relevant New Finding, with Add all relevant to timeline](docs/screenshots/walkthrough/10-ai-verdicts.png)
+
+When you are happy with the verdicts, **Add all relevant to timeline** promotes
+those rows. Evidence only ever reaches the timeline through a step like this
+one. Query results never land there on their own.
+
+It works the same way on bigger sets. Here it is going through 87 PowerShell
+network connections, and the timeline on the left is filling up as findings are
+added:
+
+![AI review in progress on 87 hits of PowerShell network activity](docs/screenshots/walkthrough/11-ai-review-running.png)
+
+A word on cost: line-by-line review reads every hit, so token usage scales with
+the size of the result set. It is great on 6 hits or 87. Think before pointing
+it at 15,000.
+
+</details>
+
+<details>
+<summary><b>9. Investigate again, with more to go on</b></summary>
+
+The timeline has gone from 1 event to 44, and each row records the query it
+came from (source `QUERY` rather than `PASTED`). The count on **Investigate**
+has gone from 24 to 532, because every new event raises angles of its own.
+
+![Timeline with 44 events from query results, Investigate showing 532 uncovered angles](docs/screenshots/walkthrough/12-timeline-grown.png)
+
+Click **Investigate** again and the next round of queries is built on what was
+just found. The first round could only ask about the user and the host. This
+round has the logon source address, so it proposes:
+
+- Pivot on remote interactive source IP 172.18.39.2
+- Trace all events involving 172.18.39.2
+- Look for code injection activity on scranton
+
+Every query explains itself. Open one and you get its objective, why it was
+generated, its priority, the open question it answers and the entities it is
+built on:
+
+![Query detail for the pivot on source IP 172.18.39.2, with objective and why it was generated](docs/screenshots/walkthrough/13-pivot-query.png)
+
+</details>
+
+<details>
+<summary><b>10. Keep going</b></summary>
+
+That is the whole loop, and it repeats for as long as the evidence keeps
+producing new leads: investigate, run, review, add to the timeline, investigate
+again.
+
+To move faster, select a batch of queries and use **Run + AI review**. For each
+selected query it runs the search if it has no results yet, then has the AI
+evaluate what came back. Tick **every hit** to also get a verdict on every
+stored row instead of a sample. It works through the queries one at a time,
+shows which one it is on, and can be stopped at any point.
+
+![Run + AI review working through 20 selected queries, currently on 1 of 20](docs/screenshots/walkthrough/14-run-ai-review-bulk.png)
+
+The same cost warning applies, more so with **every hit** ticked.
+
+</details>
+
+<details>
+<summary><b>11. Optional: let it drive</b></summary>
+
+Everything above is the default, manual mode: you approve, reject and run each
+step. **Settings › Automation** lets you hand over as much of the loop as you
+like.
+
+![Automation settings, with every option off by default](docs/screenshots/walkthrough/15-automation-settings.png)
+
+| Setting | What it does |
+|---|---|
+| Auto-generate queries for new events | Proposes queries as soon as events are added |
+| Auto-run (execute) generated queries | Runs them without waiting for you |
+| Auto-evaluate results | Has the AI evaluate each result set |
+| Auto-enumerate | Accepts suggested pivots to widen the investigation |
+| Max queries auto-run per pass (1–200) | Cap on searches per pass, default 25 |
+| Max pivot generations to follow (0–5) | How many rounds deep it may go, default 2 |
+| Run automatically whenever an event is added | Starts a pass on every new event |
+
+Turn them all on and you have, in effect, YOLO mode: paste one event and the
+pipeline generates, runs, evaluates and follows its own pivots, bounded only by
+the two caps. All of it is off by default, and it is worth understanding the
+manual loop before you switch it on. The caps are there to protect your SIEM
+and your token budget, so raise them with care.
+
+You can also trigger a single automated pass on demand from the arrow next to
+**Investigate** (**Auto-run**), without changing any settings.
+
+</details>
 
 ---
 
@@ -73,7 +357,7 @@ without pointing it at anything real:
 - **Where it lives:** the data itself isn't stored in this repo. The loader
   downloads the 13 MB archive straight from OTRF, verifies its SHA-256, and
   indexes it into your local Elasticsearch (see
-  [How to start the application](#how-to-start-the-application)). The download
+  [Quick start](#quick-start)). The download
   is kept in `infrastructure/elastic/data/`.
 
 Full provenance, licence and field reference:
@@ -105,7 +389,7 @@ Full provenance, licence and field reference:
                                                           (NOT executed)
 ```
 
-Every edge of that graph is recorded as **provenance** (Part 9): you can always
+Every edge of that graph is recorded as **provenance**: you can always
 answer "why was this query generated?", "which result produced this timeline
 event?", and "why was it considered relevant?".
 
@@ -142,283 +426,29 @@ Two abstraction seams keep the moat (the engine) independent of vendors:
 
 ---
 
-## Directory structure
-
-```
-soc_tool/
-├── infrastructure/elastic/     # the local SIEM (set up separately) — see its README
-│   ├── docker-compose.yml       Elasticsearch 9.4.4 + Kibana
-│   ├── scripts/, queries/       loader, ECS transform, 22-query pack
-│   └── DATASET.md, API.md        197k-event APT29 + synthetic corpus
-│
-├── backend/                    # FastAPI service (this is the product backend)
-│   ├── app/
-│   │   ├── models.py            SQLAlchemy domain model (Part 14)
-│   │   ├── schemas/             canonical event, intents, AI contracts
-│   │   ├── services/
-│   │   │   ├── normalizer.py    raw event → canonical schema
-│   │   │   ├── templates.py     investigative intent library
-│   │   │   ├── engine.py        timeline, events, promotion, coverage
-│   │   │   ├── query_engine.py  generate → execute → evaluate → pivot
-│   │   │   ├── provenance.py    provenance edges
-│   │   │   ├── adapters/        QueryAdapter interface + Elastic
-│   │   │   └── ai/              AIProvider interface + heuristic + OpenAI + Claude
-│   │   └── routers/             HTTP API
-│   ├── tests/                   87 tests incl. e2e Scenario A & B
-│   └── README.md
-│
-└── frontend/                   # React + TypeScript workspace
-    └── src/
-        ├── api/                 typed client (talks only to /api)
-        └── components/          Timeline · InvestigationPanel · EventDetails
-```
-
----
-
-## Technology choices (Part 20) and rationale
-
-| Layer | Choice | Why |
-|---|---|---|
-| Backend | **Python / FastAPI** | Reuses the Elastic env's ECS normalizer; Pydantic gives validated AI output for free; SQLAlchemy models provenance as typed entities. Full rationale in `backend/README.md`. |
-| Database | **SQLite** (SQLAlchemy) | Local-first, zero-config, first-class entities. No Postgres until there's a concrete reason (Part 20). |
-| AI | **OpenAI** (Responses API, strict Structured Outputs) or **Anthropic Claude** (`messages.parse`) | Validated structured output against Pydantic schemas. Behind the `AIProvider` seam so a local/customer-hosted model can replace either (Part 19). A deterministic heuristic provider works with no key at all. |
-| SIEM | **Elasticsearch** via an adapter | First data source; the engine is vendor-neutral (Part 12). |
-| Frontend | **React + TypeScript + Vite** | Standard, fast on a laptop. |
-| Layout | **react-resizable-panels** | The three-pane resizable/collapsible workspace (Part 5). |
-| Virtualization | **@tanstack/react-virtual** | Timeline and result lists render only visible rows — handles large sets without thousands of DOM nodes (Part 18). |
-
-The UI deliberately uses a hand-built operational design system rather than a
-generic component kit, per Part 21 ("professional SOC/DFIR tool… not a generic
-chatbot"). It is a dense, dark, forensic-timeline layout — not a chat window.
-
----
-
-## How to start the application
-
-### 1. Start the SIEM (once)
-
-```bash
-cd infrastructure/elastic
-cp .env.example .env            # fill in the 4 secrets (its README explains)
-docker compose up -d
-docker compose run --rm loader setup      # download + index ~197k events (~4 min)
-docker compose run --rm loader validate   # 40 checks — confirms the data source
-```
-
-### 2. Start the backend
-
-```bash
-cd backend
-python -m venv .venv
-.venv/Scripts/pip install -r requirements.txt         # Windows
-cp .env.example .env
-# set ELASTIC_PASSWORD to the SOC_APP_PASSWORD from infrastructure/elastic/.env
-.venv/Scripts/python -m uvicorn app.main:app --reload --port 8000
-```
-
-Verify: <http://localhost:8000/api/system/health> → `"ok": true`.
-
-### 3. Start the frontend
-
-```bash
-cd frontend
-npm install
-npm run dev                     # http://localhost:5173
-```
-
-Open <http://localhost:5173>. Create an investigation, click **Paste Event**
-(use a built-in sample), then **Generate — New Events**.
-
----
-
-## How it connects to local Elastic (Part 13)
-
-The backend's **Elastic adapter** holds the credential and issues bounded
-queries. The browser only ever makes same-origin `/api/*` calls (the Vite dev
-server proxies `/api` → `:8000`). **Elasticsearch credentials never reach the
-browser.** Every query the adapter sends carries a mandatory `@timestamp` range,
-a `size` cap, a timeout, and a `track_total_hits` ceiling.
-
-Point the backend at Elastic with a least-privilege read-only account or API
-key (mint one with `cd infrastructure/elastic && docker compose run --rm loader
-apikey`).
-
----
-
-## Environment variables
-
-**Backend** (`backend/.env`) — full table in `backend/README.md`:
-
-```
-ELASTIC_URL=http://localhost:9200
-ELASTIC_USERNAME=soc_app
-ELASTIC_PASSWORD=<from infrastructure/elastic/.env>
-ELASTIC_INDEX_PATTERN=soc-events-*
-AI_PROVIDER=openai               # "heuristic" | "openai" | "anthropic" | "ollama"
-OPENAI_API_KEY=                  # required only for AI_PROVIDER=openai
-OPENAI_MODEL=gpt-5.4
-OPENAI_REASONING_EFFORT=low      # "" | low | medium | high
-ANTHROPIC_API_KEY=               # required only for AI_PROVIDER=anthropic
-ANTHROPIC_MODEL=claude-opus-4-8
-```
-
-`backend/.env` is git-ignored and is the only place a key belongs;
-`backend/.env.example` is the committed template and must stay empty.
-
-**Frontend** — none required; `/api` is proxied to the backend in dev.
-
----
-
-## How the AI provider is configured (Part 15/16/19)
+## AI providers
 
 Set `AI_PROVIDER` in `backend/.env`:
 
-- **`heuristic`** — deterministic, no key, works offline. It is a real provider:
-  it produces valid queries (from the intent library), rule-based evaluations,
-  and grounded pivots. This is what the test suite runs against, so the whole
-  product loop is verified with no external dependency.
-- **`openai`** — calls an OpenAI model (default `gpt-5.4`) through the official
-  SDK's Responses API with **strict Structured Outputs**. Set `OPENAI_API_KEY`.
-  `OPENAI_BASE_URL` points it at Azure/a gateway/an OpenAI-compatible host.
-- **`anthropic`** — calls Claude (`claude-opus-4-8`) through the official SDK
-  with `messages.parse` and validated Pydantic output. Set `ANTHROPIC_API_KEY`.
-- **`ollama`** — any local or self-hosted model behind an OpenAI-compatible
-  `/v1` endpoint (Ollama, LM Studio, vLLM, llama.cpp server). Set
-  `OLLAMA_BASE_URL` and `OLLAMA_MODEL`. Pointed at localhost, nothing leaves
-  the machine.
+| Value | What it is | Status |
+|---|---|---|
+| `heuristic` | Deterministic, rule-based engine. No key, works offline. The default. | What the test suite runs against |
+| `openai` | OpenAI models with strict Structured Outputs. | Run end to end against a live key |
+| `anthropic` | Claude, with validated structured output. | Unit tested; not yet run against a live key |
+| `ollama` | Any local or self-hosted model behind an OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, llama.cpp). | Works with whatever the model can manage |
 
-Both LLM providers fall back to the heuristic engine on any error (unless
-`AI_FALLBACK_TO_HEURISTIC=false`), so the loop never breaks because of the LLM.
-`/api/system/health` reports `ai.provider`, `ai.model` and `ai.live`, and the
-UI badge shows the model — a provider that quietly fell back is visible, not
-hidden behind its name.
+Whichever you pick:
 
-**Why the OpenAI provider has its own "wire" schemas.** Strict Structured
-Outputs rejects free-form objects and most JSON-Schema constraints, and
-`QueryIntent.params` is a `dict`. So the model fills a flat, strict-safe schema
-(`params` as name/value pairs) which is then converted and **re-validated**
-against the shared app schemas. Anything that will not convert is dropped, never
-repaired: an unknown `intent_key`, a parameter under a name the intent does not
-declare, an invented `result_id`, or a query that violates a schema constraint.
-An unusable time window is the one exception — it is replaced with a window
-anchored on the analyst's own evidence rather than losing the query.
+- The AI can only choose **intents from a fixed catalogue** and fill them with
+  **entities taken from real events**. It never writes backend query syntax.
+- Only **normalized fields** are sent to an LLM. The verbatim source event is
+  never sent. With `heuristic`, or a local model on localhost, nothing leaves
+  the machine at all.
+- Every AI output is validated before use, and if an LLM call fails the engine
+  falls back to the rule-based provider and says so in the UI.
 
-The intent catalog sent to the model is generated from the template library
-(`services/templates.py: catalog_lines()`), including each intent's exact
-parameter names, so the prompt cannot drift from what the adapter reads.
-`test_advertised_catalog_params_all_translate` asserts that for every intent in the catalogue.
-
-Both implement the same `AIProvider` interface and return the same validated
-schemas, so the engine, API, and UI are identical either way. There are separate
-methods for generate-queries and evaluate-results — no single mega-prompt
-(Part 15). Every AI output is validated before use, and the AI can only propose
-**intents from a fixed catalog** and **entities taken from real events** — it
-never emits backend query syntax.
-
-**What leaves the machine when an LLM provider is enabled (Part 19).** Only
-**normalized fields** — timestamp, user, host, IPs, process, command line,
-entity IDs, hash, outcome, and the intent catalog. `raw_content` (the verbatim
-source document) is never sent, and neither is the stored raw excerpt of a
-query result; result evaluation sends the normalized summaries only, capped at
-`AI_MAX_RESULTS_IN_CONTEXT` (default 50). With `AI_PROVIDER=heuristic`
-**nothing leaves the machine at all**. `test_payload_never_contains_raw_content`
-asserts the boundary.
-
-**Trust boundaries (Part 16/17) are enforced in the data model**, not just
-convention:
-
-- `TimelineEvent.raw_content` is written once and never updated.
-- `analyst_notes` and `ai_context` are separate columns; note endpoints write
-  only the former, AI code paths write only the latter.
-- Evaluations and pivots live in their own tables, clearly AI-authored.
-
----
-
-## How the canonical event schema works (Part 7)
-
-`app/schemas/canonical.py` defines `CanonicalEvent`. **Normalize what we can,
-preserve what we cannot, never discard original evidence.** Only `timestamp` and
-`raw_content` are required; every other field is optional so sparse events (a
-login has no process; a process start has no destination IP) map cleanly.
-
-The normalizer (`services/normalizer.py`) detects three input formats and maps
-each onto the canonical schema:
-
-- **ECS** — Elastic Common Schema (what our corpus and query results return)
-- **windows_flat** — raw Windows event-log / NXLog JSON (`Channel`/`EventID`/…)
-- **generic** — best-effort field discovery for anything else
-
-The complete original event is always kept verbatim in `raw_content` (the "Raw
-Content" pane), with `raw_content_format` and an `original_event_reference` back
-to the source `index/_id`. Deterministic entity extraction populates the
-investigation's entity index and drives coverage tracking.
-
----
-
-## How query adapters work (Part 12)
-
-The engine expresses investigative intent independent of any backend:
-
-```python
-QueryIntent(intent_key="process.powershell_by_user",
-            params={"user": "pbeesly"},
-            time_range=TimeWindow(gte=…, lte=…))
-```
-
-An adapter implements `translate(intent) -> TranslatedQuery` and
-`execute(translated) -> AdapterExecutionResult`. The Elastic adapter is the only
-module that knows Query DSL; it maps each intent key to a bounded `bool` query
-and normalizes ECS hits back to canonical events. Intents that an adapter can't
-translate are rejected before a query is ever persisted.
-
-### Adding another SIEM connector in the future (Part 12)
-
-1. Create `services/adapters/splunk.py` with a `SplunkAdapter(QueryAdapter)`:
-   implement `translate` (intent → SPL), `execute` (run + normalize to
-   `CanonicalEvent`), and `health`.
-2. Register it: `register_adapter(SplunkAdapter())` in `adapters/__init__.py`.
-3. Set a query's `data_source` to `"splunk"`.
-
-Nothing in the engine, routers, AI providers, or frontend changes. The intent
-catalog in `services/templates.py` is shared across all backends; each adapter
-just needs a builder for the intent keys it supports.
-
----
-
-## Query coverage — what "New Events" means (Part 2)
-
-Coverage is **not** recency. When an event is added, the engine seeds one
-`EventCoverage` row per *applicable investigative intent* (computed from the
-event's populated fields), all initially uncovered.
-
-- **Generate — New Events** targets only `(event, intent)` pairs with no query
-  yet. It will not re-propose an angle already covered for an event, so repeated
-  clicks don't regenerate the same queries.
-- **Generate — All Events** reassesses the entire timeline and may produce
-  new or overlapping queries; the UI labels it as the broader action.
-
-Coverage rows advance through generated → executed → evaluated, giving each
-event a real investigation state rather than a boolean "seen".
-
----
-
-## Testing (Part 23)
-
-87 tests, all passing (the 4 end-to-end tests need the local Elastic running):
-
-```bash
-cd backend && .venv/Scripts/python -m pytest tests/ -q
-```
-
-- **Unit** — normalization & raw-content preservation, entity extraction, intent
-  translation & DSL bounds, coverage tracking, query-generation schema
-  validation, result normalization, evaluation & pivot generation,
-  pivot→query conversion, provenance edges.
-- **API** — the full loop through FastAPI incl. analyst-note isolation from AI.
-- **End-to-end (Scenario A & B)** against **real Elasticsearch**: suspicious
-  login → generate → execute → evaluate → select → add to timeline; PowerShell →
-  generate → execute → evaluate → pivot → new query → execute → evaluate → add
-  evidence. These auto-skip if Elastic is down.
+Details, including exactly what is sent and how output is validated:
+[`docs/AI_PROVIDERS.md`](docs/AI_PROVIDERS.md).
 
 ---
 
@@ -432,13 +462,13 @@ cd backend && .venv/Scripts/python -m pytest tests/ -q
   bounded `track_total_hits`, but re-querying the SIEM per filter keystroke is
   not implemented.
 - **Single user, no auth.** No accounts, RBAC, or multi-analyst collaboration
-  (explicitly out of scope, Part 22).
+  (explicitly out of scope).
 - **Heuristic provider is rule-based**, not an LLM. It is genuinely useful and
   deterministic, but an LLM provider produces richer reasoning. It exists so the
   product works with zero external dependencies and is fully testable.
 - **One verified SIEM (Elastic).** Connectors for Splunk, Wazuh, CrowdStrike
   and SentinelOne are written but have not been tested against live systems.
-- **"Go to Query"** (open in native SIEM UI) is deliberately not built (Part 3).
+- **"Go to Query"** (open in native SIEM UI) is deliberately not built.
 - **Timeline loads all events for an investigation** into the client (virtualized
   render). Fine for realistic case sizes; very large cases would need windowed
   fetching.
@@ -454,24 +484,22 @@ cd backend && .venv/Scripts/python -m pytest tests/ -q
 
 ---
 
-## Recommended next development steps
+## Documentation
 
-1. **Async query execution** — move `execute` to a job model
-   (`running → complete/failed` with polling or SSE), so long SIEM queries don't
-   block the request. The `QueryExecution` entity already models this.
-2. **Exercise the Claude provider end-to-end** with a real key and add a small
-   eval harness comparing heuristic vs Claude query/pivot quality on Scenarios
-   A–D — this is the product's moat (Part 11), so measure it.
-3. **Provenance visualization** — the graph is fully recorded; add a UI view of
-   the `event → query → execution → evaluation → pivot → query` chain.
-4. **Second adapter (Splunk)** to prove the seam under a genuinely different
-   query language, and to force any Elastic-specific assumptions out of the
-   engine.
-5. **Session/logon-id correlation** in the intent library (the ECS data has
-   `winlog.logon.id`) for tighter "activity during this session" pivots.
-6. **Playbook library growth** — the intent templates are the accumulated-knowledge
-   asset; add MITRE ATT&CK technique tags and per-intent success tracking.
-```
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): directory layout, technology
+  choices, the canonical event schema, query adapters and how to add a SIEM
+  connector, and how query coverage works.
+- [`docs/AI_PROVIDERS.md`](docs/AI_PROVIDERS.md): provider configuration,
+  validation, what leaves the machine, and trust boundaries.
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md): running without Docker,
+  environment variables, how the backend connects to Elastic, testing, and
+  next steps.
+- [`docs/INTENT_ROADMAP.md`](docs/INTENT_ROADMAP.md): the investigative-angle
+  catalogue and where it is going.
+- [`infrastructure/elastic/DATASET.md`](infrastructure/elastic/DATASET.md): the
+  example dataset in full.
+
+---
 
 ## License
 

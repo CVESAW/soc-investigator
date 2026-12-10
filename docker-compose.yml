@@ -1,0 +1,44 @@
+# =============================================================================
+# Cursor for SOC — the application (backend + frontend)
+# =============================================================================
+# The local Elastic stack is a separate compose project in
+# infrastructure/elastic. This file joins its network, so start that first, or
+# just run ./quickstart.sh (quickstart.ps1 on Windows), which does everything.
+#
+# Both ports are bound to 127.0.0.1 only: this is a single-user tool with no
+# authentication and must not be exposed to a network.
+# =============================================================================
+
+name: cursor-for-soc
+
+services:
+  backend:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      # Inside Docker, Elasticsearch is reached by container name, not localhost.
+      ELASTIC_URL: http://soc-elasticsearch:9200
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - appdata:/app/data
+    networks: [soc-elastic]
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      VITE_API_TARGET: http://backend:8000
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on: [backend]
+    networks: [soc-elastic]
+    restart: unless-stopped
+
+volumes:
+  appdata:
+
+networks:
+  soc-elastic:
+    external: true
+    name: soc-elastic_net

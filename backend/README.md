@@ -9,7 +9,7 @@ React frontend  ──HTTP──▶  FastAPI backend  ──▶  Elastic adapter
                                └──▶  AI provider (heuristic | OpenAI | Claude)
 ```
 
-## Why Python/FastAPI (Part 20)
+## Why Python/FastAPI
 
 Chosen over Node for three concrete reasons in this codebase:
 
@@ -21,9 +21,9 @@ Chosen over Node for three concrete reasons in this codebase:
 2. **Structured AI output.** Pydantic + the vendor SDKs' native structured
    output (OpenAI `responses.parse`, Anthropic `messages.parse`) give
    schema-checked LLM output with almost no glue. Every AI result is a
-   validated Pydantic model before the engine touches it (Part 15).
+   validated Pydantic model before the engine touches it.
 3. **SQLAlchemy** models the provenance graph as first-class typed entities
-   (Part 14), not JSON blobs.
+  , not JSON blobs.
 
 ## Run
 
@@ -69,7 +69,7 @@ Open <http://localhost:8000/docs> for the live API.
 .venv/Scripts/python -m pytest -m "not e2e" -q    # skip the live-Elastic scenarios
 ```
 
-`test_e2e_elastic.py` (Part 23 Scenarios A & B) runs against the real local
+`test_e2e_elastic.py` (Scenarios A & B) runs against the real local
 Elasticsearch and auto-skips when it is unreachable.
 
 ## Layout
@@ -77,7 +77,7 @@ Elasticsearch and auto-skips when it is unreachable.
 ```
 app/
   config.py              settings (pydantic-settings)
-  db.py, models.py       SQLite + SQLAlchemy domain model (Part 14)
+  db.py, models.py       SQLite + SQLAlchemy domain model
   main.py                FastAPI app + CORS
   schemas/               canonical event, intents, AI contracts, API bodies
   services/
