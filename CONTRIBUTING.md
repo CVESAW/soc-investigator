@@ -1,21 +1,13 @@
 # Contributing to SOC Investigator
 
-Thanks for your interest in contributing. This document covers the contributor
-agreement, how to get set up, and where the natural extension points are.
+Thanks for your interest in contributing. This document covers licensing,
+how to get set up, and where the natural extension points are.
 
-## Contributor License Agreement (required)
+## Licensing of contributions
 
-SOC Investigator is released under the [Business Source License 1.1](LICENSE),
-and the Licensor also offers it under separate commercial terms. So that
-community contributions can be included in both the source-available and the
-commercial editions, **every contributor must agree to the
-[Contributor License Agreement](CLA.md) before their contribution can be
-merged.** The CLA lets you keep ownership of your work while granting the
-Licensor the rights needed to distribute it under both licenses.
-
-By opening a pull request you confirm that you have read and agree to `CLA.md`
-for that contribution. (For your first PR, please also state agreement explicitly
-in a comment.)
+SOC Investigator is released under the [Apache License 2.0](LICENSE). By
+submitting a pull request you agree that your contribution is licensed under the
+same terms (Apache 2.0, section 5). No separate agreement is needed.
 
 ## Development setup
 

@@ -409,21 +409,11 @@ cd backend && .venv/Scripts/python -m pytest tests/ -q
 
 ## License
 
-SOC Investigator is source-available under the
-[Business Source License 1.1](LICENSE).
+SOC Investigator is open source under the
+[Apache License 2.0](LICENSE). You can use, modify, self-host and redistribute
+it, commercially or otherwise.
 
-- **You may** read, run, modify, self-host, and use it in production — including
-  internally at your organization.
-- **You may not** offer it (or a derivative) to third parties as a hosted,
-  embedded, or managed commercial product/service that competes with the
-  Licensor's paid version, without a commercial license.
-- **On 2029-07-27** (or four years after each version's release, whichever comes
-  first) each version converts automatically to the **Apache License 2.0**.
-
-This is *source-available*, not an OSI-approved "open source" license. For
-commercial licensing or a hosted edition, contact **samuelhamills@gmail.com**.
-
-Contributions are welcome under the [Contributor License Agreement](CLA.md); see
+Contributions are welcome under the same license; see
 [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately per
 [SECURITY.md](SECURITY.md).
 
