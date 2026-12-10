@@ -2,7 +2,7 @@
 
 This is a real investigation, start to finish, on the bundled APT29 dataset
 (~197k events, loaded by `infrastructure/elastic`). It starts the way most
-hunts start, with a broad search in the SIEM, and shows where SOC Investigator
+hunts start, with a broad search in the SIEM, and shows where Cursor for SOC
 takes over.
 
 Nothing here is specific to PowerShell or to this dataset. Any event you can
@@ -53,7 +53,7 @@ Open one of the hits, switch the document flyout to the **JSON** tab and use
 
 ![Kibana document flyout on the JSON tab with Copy to clipboard](screenshots/walkthrough/02-kibana-copy-json.png)
 
-## 3. Paste it into SOC Investigator
+## 3. Paste it into Cursor for SOC
 
 Create an investigation, click **Paste Event** and paste the JSON exactly as it
 came out of Kibana. There is nothing to clean up first. The tool accepts ECS,

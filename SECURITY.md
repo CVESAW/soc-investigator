@@ -1,6 +1,6 @@
 # Security Policy
 
-SOC Investigator is a defensive security tool that mediates access to SIEM/EDR
+Cursor for SOC is a defensive security tool that mediates access to SIEM/EDR
 data sources and handles their credentials. Please treat vulnerability reports
 accordingly.
 

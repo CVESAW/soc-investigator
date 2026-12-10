@@ -1,11 +1,11 @@
-# Contributing to SOC Investigator
+# Contributing to Cursor for SOC
 
 Thanks for your interest in contributing. This document covers licensing,
 how to get set up, and where the natural extension points are.
 
 ## Licensing of contributions
 
-SOC Investigator is released under the [Apache License 2.0](LICENSE). By
+Cursor for SOC is released under the [Apache License 2.0](LICENSE). By
 submitting a pull request you agree that your contribution is licensed under the
 same terms (Apache 2.0, section 5). No separate agreement is needed.
 

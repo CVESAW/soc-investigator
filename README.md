@@ -1,10 +1,24 @@
-# SOC Investigator — "Cursor for SOC Analysts"
+# Cursor for SOC
 
-An AI-assisted security investigation workspace. An analyst works from a curated
-event timeline while an investigation engine helps them discover more evidence
-through **explicit, controllable** query generation and execution.
+We're at the stage now where, if all the available evidence sat behind an API
+or in a pile of CSVs, you could probably just set Claude Code loose on an
+investigation and watch it gather most of the evidence.
 
-The core philosophy is enforced by the architecture, not just the UI:
+The problem is that investigations need a human in the loop, and need to keep
+one there:
+
+- **Humans still have an intuitive edge.** Sometimes something just looks wrong
+  before you can say why.
+- **Humans can check things a tool can't**, like the specific context of an
+  organisation or its network.
+- **It's the kind of important task where a human should be in the loop.**
+
+So while I was playing around with using Claude Code to review investigative
+data, I built this tool instead, so that the human stays in the loop. You work
+from a curated timeline of events. The AI proposes queries and pivots, and you
+decide which ones run and what counts as evidence.
+
+That philosophy is enforced by the architecture, not just the UI:
 
 > **AI suggests. Analyst decides.**
 
@@ -19,6 +33,15 @@ results never enter the timeline on their own. Raw evidence is never modified.
 AI-inferred content is stored in different columns from analyst-authored content
 and source-derived content, so the three can never be confused.
 
+**A note on the investigative angles.** The AI doesn't write queries freehand.
+It picks from a catalogue of investigative angles (called *intents* in the
+code), such as "other PowerShell activity by this user" or "logons from this
+source IP". There are 35 of them today, and I wrote them more or less off the
+top of my head. When commercial versions of this kind of tool come out, built
+by other people, expect far more extensive catalogues. If there's an angle you
+always check and it's missing, it's one template to add: see
+[`docs/INTENT_ROADMAP.md`](docs/INTENT_ROADMAP.md).
+
 ---
 
 ## See it in action
@@ -30,6 +53,31 @@ follows a real investigation on the bundled APT29 dataset, with screenshots of
 every step: finding a starting event in Kibana, pasting the raw JSON, running
 the suggested queries, having the AI review results line by line, and pivoting
 again on what it finds.
+
+---
+
+## Example data
+
+The repo comes with a loader for a public test dataset, so you can try the tool
+without pointing it at anything real:
+
+- **What it is:** day 1 of the MITRE ATT&CK Evaluations **APT29** emulation,
+  196,081 Windows events, plus 1,347 synthetic baseline events. It was captured
+  and published by the Open Threat Research Forge (OTRF)
+  [Security-Datasets](https://github.com/OTRF/Security-Datasets) project
+  (formerly Mordor).
+- **It is test data.** The attack was run against a purpose-built lab range.
+  There is no real organisation, no real personal data and no production
+  telemetry in it; the account names (`pbeesly`, `dschrute`) are fictional. It
+  is MIT licensed, so you can do what you like with it.
+- **Where it lives:** the data itself isn't stored in this repo. The loader
+  downloads the 13 MB archive straight from OTRF, verifies its SHA-256, and
+  indexes it into your local Elasticsearch (see
+  [How to start the application](#how-to-start-the-application)). The download
+  is kept in `infrastructure/elastic/data/`.
+
+Full provenance, licence and field reference:
+[`infrastructure/elastic/DATASET.md`](infrastructure/elastic/DATASET.md).
 
 ---
 
@@ -258,7 +306,7 @@ anchored on the analyst's own evidence rather than losing the query.
 The intent catalog sent to the model is generated from the template library
 (`services/templates.py: catalog_lines()`), including each intent's exact
 parameter names, so the prompt cannot drift from what the adapter reads.
-`test_advertised_catalog_params_all_translate` asserts that for all 17 intents.
+`test_advertised_catalog_params_all_translate` asserts that for every intent in the catalogue.
 
 Both implement the same `AIProvider` interface and return the same validated
 schemas, so the engine, API, and UI are identical either way. There are separate
@@ -427,7 +475,7 @@ cd backend && .venv/Scripts/python -m pytest tests/ -q
 
 ## License
 
-SOC Investigator is open source under the
+Cursor for SOC is open source under the
 [Apache License 2.0](LICENSE). You can use, modify, self-host and redistribute
 it, commercially or otherwise.
 
